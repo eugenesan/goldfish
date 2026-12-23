@@ -23,7 +23,7 @@ def words_on_screen(dev):
 
 
 def test_counted_dice_warned_then_start_over(dev):
-    dev.tap("Create new seed")
+    dev.tap("New / Load seed")
     dev.tap("Dice rolls")
     roll(dev, COUNTED[:49])
     assert dev.screen == "ENTROPY_DICE"   # nothing said before the last roll
@@ -36,7 +36,7 @@ def test_counted_dice_warned_then_start_over(dev):
 
 
 def test_counted_dice_used_anyway(dev):
-    dev.tap("Create new seed")
+    dev.tap("New / Load seed")
     dev.tap("Dice rolls")
     roll(dev, COUNTED)
     dev.tap("I really rolled these")
@@ -47,14 +47,14 @@ def test_counted_dice_used_anyway(dev):
 
 
 def test_fair_dice_no_warning(dev):
-    dev.tap("Create new seed")
+    dev.tap("New / Load seed")
     dev.tap("Dice rolls")
     roll(dev, "22242454136553153234335553456544655622342664655563")
     assert "Keep it offline" in dev.text()
 
 
 def test_patterned_coins_warned(dev):
-    dev.tap("Create new seed")
+    dev.tap("New / Load seed")
     dev.tap("Coin flips")
     flip(dev, "1101" * 32)
     assert dev.screen == "ENTROPY_SUSPECT"
@@ -66,7 +66,7 @@ def test_patterned_coins_warned(dev):
 
 @pytest.mark.parametrize("method, enter, count", [("Dice rolls", roll, "3 of 50"), ("Coin flips", flip, "3 of 128")])
 def test_back_asks_before_dropping_entries(dev, method, enter, count):
-    dev.tap("Create new seed")
+    dev.tap("New / Load seed")
     dev.tap(method)
     dev.back()
     assert dev.screen == "NEW_SEED"       # nothing entered, nothing to ask

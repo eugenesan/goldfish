@@ -1,0 +1,77 @@
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "seedkeeper.h"
+#include "seedqr.h"
+
+// SeedKeeper card session for the Goldfish UI (goldfish-nexus Phase 1b).
+// Wraps kert/nexus's NFC dispatcher + SeedKeeper applet stack: a PIN-first,
+// single-presentation card session with secure channel required, plus the
+// flows the UI needs (identify, load, generate new, save, list/info/delete).
+//
+// All calls are blocking (call them after showing a "tap the card" screen);
+// the simulator's virtual card returns immediately and PC/SC waits for the
+// reader's card.  The session keys and PIN copy are scrubbed on close.
+
+// Close any open reader/session and wipe its secrets.  Safe to call anytime.
+void sk_card_close();
+
+// Standalone read-only identification (no PIN): SELECT, GET_STATUS, secure
+// channel init and authentikey fingerprint.  `is_new` reports whether this
+// authentikey fingerprint was not seen earlier this runtime; identifying here
+// marks it seen.  Fills fp (32 bytes) on success.
+int sk_card_identify(uint8_t fp[32], bool *is_new, char *err, size_t err_cap);
+
+// PIN-first open and login: prepares the reader, waits for a card, selects the
+// applet, refuses plaintext cards, establishes the secure channel, pins the
+// card authentikey and verifies `pin`.
+int sk_card_login(const char *pin, char *err, size_t err_cap);
+
+// Re-open the card and verify the PIN already held by the session (used after
+// a link loss or when an operation asks for one fresh presentation).
+int sk_card_relogin(char *err, size_t err_cap);
+
+// Card status/memory (requires login).
+int sk_card_info(kern_seedkeeper_card_status_t *status,
+                 kern_seedkeeper_memory_status_t *mem, char *err,
+                 size_t err_cap);
+
+// List all secret headers (requires login).  *count is capacity in / count out.
+int sk_card_list(kern_seedkeeper_header_t *out, size_t *count, char *err,
+                 size_t err_cap);
+
+// Export a secret payload (requires login).
+int sk_card_export(uint16_t id, uint8_t *out, size_t *out_len, char *err,
+                   size_t err_cap);
+
+// Delete a secret by id (requires login).
+int sk_card_delete(uint16_t id, char *err, size_t err_cap);
+
+// Generate a 32-byte entropy seed on the card, export it, and delete the
+// temporary secret from the card.  No device randomness is mixed (Goldfish's
+// trusted-card path keeps the no-local-RNG invariant).  On success out->len=32.
+int sk_card_generate_seed(SeedEntropy *out, char *err, size_t err_cap);
+
+// Export the chosen mnemonic-type secret, unpack its BIP39 payload (entropy +
+// optional stored passphrase), verify the stored master seed, and load it into
+// Goldfish's wallet (passphrase applied when the secret carried one).
+int sk_card_load_secret(uint16_t id, char *err, size_t err_cap);
+
+// Save the loaded seed to the card as a BIP39 Masterseed secret with `label`
+// (passphrase not stored: Goldfish never keeps the passphrase text, like its
+// other backup methods; load accepts combined mnemonic+passphrase secrets).
+int sk_card_save_loaded(const char *label, uint16_t *id_out, char *err,
+                        size_t err_cap);
+
+// Four BIP39 words from a 32-byte card fingerprint (two 24-bit slices of
+// SHA-256(fp), two 11-bit indices each) and the first 8 fingerprint hex chars.
+void sk_card_fingerprint_words(const uint8_t fp[32], char w1[32], size_t c1,
+                               char w2[32], size_t c2, char w3[32], size_t c3,
+                               char w4[32], size_t c4, char hex[17]);
+
+bool sk_card_logged_in();
+
+// User-readable status text for a card status word (0/9000 -> communication
+// failed, as in kern's page).
+void sk_card_describe_status(uint16_t sw, char *buf, size_t cap);

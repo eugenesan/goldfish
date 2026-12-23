@@ -16,7 +16,7 @@ def check_lingers(dev, w, at):
 
 
 def test_dice_key_stays_lit_after_release(dev):
-    dev.tap("Create new seed")
+    dev.tap("New / Load seed")
     dev.tap("Dice rolls")
     w = dev._find("label", "{DICE_4}")
     check_lingers(dev, w, (w.x1 - 4, (w.y1 + w.y2) // 2))   # beside the die face
@@ -24,7 +24,7 @@ def test_dice_key_stays_lit_after_release(dev):
 
 
 def test_coin_key_stays_lit_after_release(dev):
-    dev.tap("Create new seed")
+    dev.tap("New / Load seed")
     dev.tap("Coin flips")
     w = dev._find("label", "Heads = 1")
     check_lingers(dev, w, ((w.x1 + w.x2) // 2, w.y1 - 3))    # between the coin and its text

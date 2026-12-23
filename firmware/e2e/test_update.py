@@ -1,25 +1,55 @@
-"""Update firmware: the case has no BOOT button, so the home screen restarts
-the board into its USB bootloader. The simulator quits where the board would
-come back as a drive."""
+"""Home hamburger menu and PowerOff (Nexus UI revisions): PowerOff page,
+Cancel, long press opens PowerOff from anywhere, short press fast-forwards
+the screensaver idle counter to 0 (no lock/wipe).  The historic simulator
+UPDATE screen is not on the Home top-right anymore."""
 import pytest
 
 
-def version(dev):
-    """The version label in the top right corner of Home."""
-    return min((w for w in dev.widgets() if w.kind == "label" and w.text and w.x1 > 120), key=lambda w: w.y1)
+def open_menu(dev):
+    dev.cmd("tap 220 20")                      # top-right hamburger button
+    dev.wait(150)
+    assert dev.screen == "HOME_MENU", dev.screen
 
 
-def test_version_opens_update_and_cancel_returns(dev):
+def test_home_menu_power_off_and_cancel(dev):
     assert dev.screen == "HOME"
-    dev._tap(version(dev))
-    assert dev.screen == "UPDATE", dev.text()
-    assert "USB drive" in dev.text()
+    open_menu(dev)
+    assert "Power off" in dev.text() and "SeedKeeper" in dev.text()
+    dev.tap("Power off")
+    assert dev.screen == "POWER_OFF" and "Power off?" in dev.text()
     dev.tap("Cancel")
-    assert dev.screen == "HOME"
+    assert dev.screen == "HOME_MENU"
 
 
-def test_restart_leaves_the_firmware(dev):
-    dev._tap(version(dev))
+def test_power_off_confirm_wipes_and_exits(dev):
+    open_menu(dev)
+    dev.tap("Power off")
+    assert dev.screen == "POWER_OFF"
     with pytest.raises(RuntimeError, match="died"):
-        dev.tap("Restart")
+        dev.tap("Power off")
     assert dev.proc.wait(timeout=10) == 0
+
+
+def test_power_button_short_fast_forwards_screensaver(dev):
+    assert dev.screen == "HOME"
+    assert dev.cmd("saver") == ["0"]
+    dev.cmd("power short")
+    assert dev.cmd("saver") == ["1"]
+    dev.cmd("tap 120 160")                      # tap wakes, nothing else
+    dev.wait(100)
+    assert dev.cmd("saver") == ["0"]
+    assert dev.screen == "HOME"
+    dev.tap("Enter words")                      # not Home/Wallet: normal path does not engage
+    assert dev.screen == "ENTER_WORDS"
+    dev.cmd("power short")
+    assert dev.cmd("saver") == ["0"]
+
+
+def test_power_button_long_opens_power_off_and_cancel_returns(dev):
+    dev.tap("Enter words")
+    assert dev.screen == "ENTER_WORDS"
+    dev.cmd("power long")
+    dev.wait(100)
+    assert dev.screen == "POWER_OFF" and "Power off?" in dev.text()
+    dev.tap("Cancel")
+    assert dev.screen == "ENTER_WORDS"

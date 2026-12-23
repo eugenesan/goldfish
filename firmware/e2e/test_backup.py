@@ -25,7 +25,7 @@ def shown_numbers(dev):
 
 def new_seed_ready(dev):
     """A new seed from dice, written down, on Seed ready. Returns its words."""
-    dev.tap("Create new seed")
+    dev.tap("New / Load seed")
     dev.tap("Dice rolls")
     for roll in "63124551326645213355162443316625514432216653411526":
         dev.tap_icon("DICE_" + roll)
@@ -237,7 +237,7 @@ def test_seedqr_back_asks_past_the_first_part(dev):
 
 def test_discarding_a_new_seed_asks(dev):
     """Discard on a new seed's warning wipes the seed, rolls and all: it asks."""
-    dev.tap("Create new seed")
+    dev.tap("New / Load seed")
     dev.tap("Dice rolls")
     for roll in "63124551326645213355162443316625514432216653411526":
         dev.tap_icon("DICE_" + roll)

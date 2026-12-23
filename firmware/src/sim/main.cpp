@@ -337,6 +337,37 @@ static int run_shots(const char *dir) {
     ui_brightness_panel(false); pump(300);
     ui_screensaver(true); pump(3000); save(dir, "1d_screensaver");
     ui_screensaver(false); pump(300);
+    // New UI paths: hamburger menu, PowerOff page, SeedKeeper hub/identify/
+    // info/secrets, New/Load Seed with SeedKeeper new and load (virtual card).
+    auto pin = []() {
+        for (const char *c = "123456"; *c; c++) ui_sk_pin_key(*c - '0');
+        ui_sk_pin_ok();
+    };
+    ui_goto(UI_HOME_MENU); pump(300); save(dir, "1e_home_menu");
+    ui_power_button_long(); pump(300); save(dir, "1f_power_off");
+    ui_goto(UI_HOME); pump(300);
+    ui_sk_hub_begin(); pump(300); save(dir, "1g_sk_hub");
+    ui_sk_hub_identify(); pump(700); save(dir, "1h_sk_identify");
+    ui_goto(UI_SK_HUB); pump(300);
+    ui_sk_hub_info(); pump(300); save(dir, "1i_sk_pin");
+    pin(); pump(800); save(dir, "1j_sk_info");
+    ui_goto(UI_SK_HUB); pump(300);
+    ui_sk_hub_list(); pump(300);
+    pin(); pump(800); save(dir, "1k_sk_secrets");
+    ui_sk_secret_open(0); pump(300); save(dir, "1l_sk_secret");
+    ui_goto(UI_HOME); pump(300);
+    ui_goto(UI_NEW_SEED); pump(300); save(dir, "1m_new_load_seed");
+    ui_sk_begin_new(); pump(300); save(dir, "1n_sk_new_pin");
+    pin(); pump(800); save(dir, "1o_sk_new_warning");
+    ui_goto(UI_BACKUP_WORDS); pump(300); save(dir, "1p_sk_new_words");
+    ui_goto(UI_SEED_READY); pump(500); save(dir, "1q_sk_new_ready");
+    ui_goto(UI_HOME); pump(300);
+    ui_goto(UI_NEW_SEED); pump(300);
+    ui_sk_begin_load(); pump(300); save(dir, "1r_sk_load_pin");
+    pin(); pump(1000);
+    if (ui_current() != UI_WALLET || !wallet_has_seed()) { fprintf(stderr, "SeedKeeper load did not load (screen %d)\n", ui_current()); return 1; }
+    pump(300); save(dir, "1s_sk_loaded");
+    wallet_wipe(); ui_goto(UI_HOME); pump(300);
     ui_goto(UI_UPDATE); pump(300); save(dir, "1b_update");
     ui_goto(UI_SCAN_SEED);
     pump(300); save(dir, "2_scan_waiting");
@@ -430,6 +461,20 @@ static int run_shots(const char *dir) {
     if (ui_current() != UI_PSBT_OVERVIEW) { fprintf(stderr, "far-change PSBT was not accepted (screen %d)\n", ui_current()); return 1; }
     ui_goto(UI_PSBT_OUTPUT);
     ui_next_output(); pump(300); save(dir, "9b_psbt_output_far");
+
+    // Unified sighash (0x21): review shows the UNIFIED|ALL chip/line and
+    // signing uses the custom per-input path (verified in test_psbt).
+    ui_goto(UI_SCAN);
+    cam_override = false;
+    setenv("SIM_CAMERA", "sim/samples/mainpsbt_happy_gold_fish_unified_base64.png", 1);
+    for (int i = 0; i < 100 && ui_current() == UI_SCAN; i++) pump(50);
+    if (ui_current() != UI_PSBT_OVERVIEW) { save(dir, "debug_psbt_unified_scan"); fprintf(stderr, "unified PSBT was not accepted (screen %d)\n", ui_current()); return 1; }
+    pump(300); save(dir, "9c_psbt_unified");
+    ui_goto(UI_PSBT_OUTPUT);
+    ui_next_output();
+    ui_next_output();
+    if (!ui_swipe_sign()) { fprintf(stderr, "unified signing failed\n"); return 1; }
+    pump(400); save(dir, "9d_psbt_unified_signed");
 
     // Verify address: one of ours (receive #7), then a foreign one.
     ui_goto(UI_WALLET); pump(300); save(dir, "12_wallet_menu");
@@ -784,6 +829,16 @@ static int run_shots(const char *dir) {
         return 1;
     }
     fprintf(stderr, "page: %d of 24 words used as read, %d from a best guess\n", used, guessed);
+
+    // SeedKeeper save from Back up (after loading a seed): offline warning,
+    // label (default = fingerprint), PIN, save, result.
+    ui_backup_options(); pump(300); save(dir, "56_backup_options");
+    ui_sk_begin_save(); pump(300); save(dir, "56a_sk_save_warning");
+    ui_goto(UI_SK_LABEL); pump(300); save(dir, "56b_sk_label");
+    ui_sk_label_ok(nullptr); pump(300); save(dir, "56c_sk_save_pin");
+    pin(); pump(1000); save(dir, "56d_sk_saved");
+    if (ui_current() != UI_SK_TEXT) { fprintf(stderr, "SeedKeeper save did not finish (screen %d)\n", ui_current()); return 1; }
+    ui_goto(UI_WALLET_OPTIONS); pump(300);
     return 0;
 }
 
@@ -949,6 +1004,12 @@ static int run_control() {
             if (!save_ppm(line + 5)) err = "cannot write the screenshot";
         } else if (!strcmp(line, "screen")) {
             printf("%d\n", (int)ui_current());
+        } else if (!strcmp(line, "power short")) {
+            ui_power_button_short();
+        } else if (!strcmp(line, "power long")) {
+            ui_power_button_long();
+        } else if (!strcmp(line, "saver")) {
+            printf("%d\n", ui_screensaver_active() ? 1 : 0);
         } else if (!strcmp(line, "hang")) {   // never comes back: for testing what catches that
             for (volatile int i = 0;; i = i + 1) {}
         } else {

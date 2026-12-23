@@ -98,10 +98,26 @@ enum UiScreen {
     UI_PAGE_READING,     // progress while the page's words are read
     UI_PAGE_REVIEW,      // the words found, as one list to check against the backup
     UI_PAGE_WORD,        // one of them: its picture; change, remove, or add one before it
-    UI_UPDATE,           // restart into the USB bootloader, from the version on Home
+    UI_UPDATE,           // restart into the USB bootloader (historic simulator screen; no Home tap)
+    UI_HOME_MENU,        // hamburger menu: PowerOff, SeedKeeper
+    UI_POWER_OFF,        // confirm power-off: wipe RAM, then platform_power_off()
+    UI_SK_PIN,           // SeedKeeper numeric PIN keypad (4..16 digits)
+    UI_SK_BUSY,          // "Tap the card..." prompt; runs the card operation
+    UI_SK_ERROR,         // card error with Back
+    UI_SK_TEXT,          // generic read-only result page (info, identify, saved/deleted)
+    UI_SK_LOAD_LIST,     // SeedKeeper load: choose a mnemonic secret
+    UI_SK_LABEL,         // SeedKeeper save: label for the card backup
+    UI_SK_HUB,           // SeedKeeper maintenance hub
+    UI_SK_SECRETS,       // hub: card secret list
+    UI_SK_SECRET,        // hub: one secret's properties + Delete
 };
 
 void ui_build();               // shows the home screen
+// Physical power button (Nexus main loop / simulator test hook): short press
+// <400 ms fast-forwards the screensaver idle counter to 0 (normal saver path
+// on Home/Wallet, no lock/wipe); long press >=400 ms opens the PowerOff page.
+void ui_power_button_short();
+void ui_power_button_long();
 // Restarts into the RP2350's USB bootloader; never returns. One per target.
 void platform_reboot_to_bootloader();
 // goldfish-nexus (task 0 hook): power off after the seed/PSBT have been
@@ -120,6 +136,7 @@ UiScreen ui_current();
 bool ui_scanning_multisig();   // the wallet scanner was opened to load a descriptor
 // Screensaver (a minute untouched on Home or Wallet): the goldfish swims about, now and then a thought. Any tap closes it.
 void ui_screensaver(bool open);
+bool ui_screensaver_active();
 
 // For the simulator's scripted run: the same actions as the on-screen controls.
 void ui_confirm(bool yes);     // the confirmation over the screen: its own button, or Cancel
@@ -185,3 +202,16 @@ const char *ui_child_number();        // the child number as typed
 void ui_passphrase_key(const char *key);
 // Turn screen in Enter words' and Passphrase's menu: landscape, and back.
 void ui_turn();
+// SeedKeeper flow helpers (tests/scripted screenshots use these like ui_word_key).
+void ui_sk_pin_key(int k);            // digit 0..9, -1 for Del
+void ui_sk_pin_ok();
+void ui_sk_label_ok(const char *label);
+void ui_sk_choose_secret(int row);
+void ui_sk_begin_load();              // start SeedKeeper load/new/save at its PIN screen
+void ui_sk_begin_new();
+void ui_sk_begin_save();
+void ui_sk_hub_begin();
+void ui_sk_hub_identify();
+void ui_sk_hub_list();
+void ui_sk_hub_info();
+void ui_sk_secret_open(int index);

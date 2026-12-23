@@ -23,6 +23,7 @@
 #include "ur.h"
 #include "version.h"
 #include "wallet.h"
+#include "seedkeeper_card.h"
 #include "word_reader.h"
 #include "src/libs/qrcode/qrcodegen.h"
 #include "src/stdlib/builtin/lv_tlsf.h"
@@ -31,6 +32,12 @@ using namespace th;
 
 static UiScreen current = UI_HOME;
 static bool fresh_backup;                // Seed loaded screen follows a checked backup
+static void new_seed_wipe();
+static void sk_card_ui_close();
+static void sk_new_cb(lv_event_t *);
+static void sk_load_cb(lv_event_t *);
+static void sk_save_cb(lv_event_t *);
+static UiScreen power_off_back = UI_HOME;
 // The BIP-85 child loaded with Use it: its number and fingerprint, for the
 // Wallet chip. Shown only while that fingerprint is the loaded one.
 static char loaded_child[11];
@@ -478,16 +485,30 @@ static void build_home() {
     lv_obj_t *logo = lv_image_create(scr);
     lv_image_set_src(logo, &goldfish_logo);
     // Logo, name and tagline (about 116px tall) centred in the 176px above Enter words.
-    lv_obj_align(logo, LV_ALIGN_TOP_MID, 0, 30);
-    lv_obj_align(text(scr, "goldfish", &rethink_32, TEXT), LV_ALIGN_TOP_MID, 0, 88);
-    lv_obj_align(para(scr, "Sign and forget."), LV_ALIGN_TOP_MID, 0, 128);
-    // Which build this is, to compare with the one the flasher offers.
-    // Tapping it opens Update firmware: the case has no BOOT button.
-    lv_obj_t *ver = text(scr, FW_VERSION, &inter_13, TEXT_3);
-    lv_obj_align(ver, LV_ALIGN_TOP_RIGHT, -8, 6);
-    lv_obj_add_flag(ver, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_ext_click_area(ver, 12);
-    lv_obj_add_event_cb(ver, go_cb, LV_EVENT_CLICKED, GO(UI_UPDATE));
+    lv_obj_align(logo, LV_ALIGN_TOP_MID, 0, 16);
+    lv_obj_align(text(scr, "goldfish", &rethink_32, TEXT), LV_ALIGN_TOP_MID, 0, 74);
+    lv_obj_align(para(scr, "Sign and forget."), LV_ALIGN_TOP_MID, 0, 114);
+    // Top-right hamburger menu (Nexus UI revisions, bootstrap §4.9):
+    // PowerOff and SeedKeeper; Analyze device / Settings are deferred.
+    lv_obj_t *menu = lv_button_create(scr);
+    lv_obj_remove_style_all(menu);
+    lv_obj_set_size(menu, 44, 40);
+    lv_obj_align(menu, LV_ALIGN_TOP_RIGHT, -2, 0);
+    lv_obj_set_ext_click_area(menu, 12);
+    lv_obj_set_style_bg_color(menu, SURFACE_2, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(menu, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_set_style_radius(menu, 10, 0);
+    lv_obj_add_event_cb(menu, go_cb, LV_EVENT_CLICKED, GO(UI_HOME_MENU));
+    for (int i = -1; i <= 1; i++) {
+        lv_obj_t *bar = lv_obj_create(menu);
+        lv_obj_remove_style_all(bar);
+        lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(bar, 20, 2);
+        lv_obj_set_style_radius(bar, 1, 0);
+        lv_obj_set_style_bg_color(bar, TEXT_2, 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        lv_obj_align(bar, LV_ALIGN_CENTER, 0, i * 6);
+    }
     // The board has no Wi-Fi or Bluetooth hardware, and this firmware has no USB stack
     // (USB is power only): say so where a phone shows its radios.
     lv_obj_t *radios = text(scr, ICON_WIFI_OFF "  " ICON_BT_OFF, &inter_13, TEXT_3);
@@ -500,11 +521,12 @@ static void build_home() {
     lv_obj_t *words = btn_ghost(scr, ICON_KEYBOARD "   Enter words", restore_cb, nullptr, TEXT);
     lv_obj_set_height(words, 48);
     lv_obj_set_style_bg_opa(words, LV_OPA_COVER, 0);
-    lv_obj_align(words, LV_ALIGN_BOTTOM_MID, 0, -40 - 48 - 8);
+    lv_obj_align(words, LV_ALIGN_BOTTOM_MID, 0, -128);
     lv_obj_t *scan = btn_primary(scr, ICON_CAMERA "   Scan", go_cb, GO(UI_SCAN_SEED));
-    lv_obj_align(scan, LV_ALIGN_BOTTOM_MID, 0, -40);
-    // Making a new seed is a different job, so it sits apart and quieter.
-    lv_obj_align(quiet_link(scr, ICON_DICE "  Create new seed", new_seed_cb, nullptr), LV_ALIGN_BOTTOM_MID, 0, -4);
+    lv_obj_align(scan, LV_ALIGN_BOTTOM_MID, 0, -72);
+    lv_obj_t *newload = btn_ghost(scr, ICON_DICE "  New / Load seed", new_seed_cb, nullptr, TEXT);
+    lv_obj_set_height(newload, 48);
+    lv_obj_align(newload, LV_ALIGN_BOTTOM_MID, 0, -16);
     show(scr);
 }
 
@@ -1806,6 +1828,7 @@ static void build_wipe_confirm() {
     show(scr);
 }
 
+
 // ---------------------------------------------------------------- update
 // The ROM bootloader instead of a BOOT button. Only reached from Home, so no
 // seed is in RAM; restarting clears RAM anyway.
@@ -2041,25 +2064,32 @@ static void backup_exit_cb(lv_event_t *) { ui_goto(UI_WALLET_OPTIONS); }
 
 static void build_new_seed() {
     lv_obj_t *scr = screen();
-    menu_dots(topbar(scr, "New seed", to_home_cb));   // Seed words 12 | 24
+    menu_dots(topbar(scr, "New/Load seed", to_home_cb));   // Seed words 12 | 24
 
-    lv_obj_t *c = card(scr, CW, 3 * 62 + 2 + 2);
+    const int RH = 52, STEP = RH + 1;
+    lv_obj_t *c = card(scr, CW, 5 * STEP - 1);
     lv_obj_set_style_pad_all(c, 0, 0);
     lv_obj_set_style_clip_corner(c, true, 0);
-    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, BAR + 4);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, BAR + 2);
     char dice[24], coins[24];
     snprintf(dice, sizeof(dice), "%d rolls of one die", seed_dice_rolls(new_words));
     snprintf(coins, sizeof(coins), "%d coin flips", seed_coin_flips(new_words));
-    lv_obj_t *r1 = list_row(c, ICON_DICE, "Dice rolls", dice, method_cb, GO(UI_ENTROPY_DICE));
-    lv_obj_align(r1, LV_ALIGN_TOP_MID, 0, 0);
-    divider(c, 62);
-    lv_obj_t *r2 = list_row(c, ICON_COINS, "Coin flips", coins, method_cb, GO(UI_ENTROPY_COINS));
-    lv_obj_align(r2, LV_ALIGN_TOP_MID, 0, 63);
-    divider(c, 125);
     char draw[32];
     snprintf(draw, sizeof(draw), "%d from a hat", new_words);
-    lv_obj_t *r3 = list_row(c, ICON_KEYBOARD, "Draw words", draw, draw_cb);
-    lv_obj_align(r3, LV_ALIGN_TOP_MID, 0, 126);
+    struct Row { const char *icon, *title, *sub; lv_event_cb_t cb; void *ud; };
+    const Row rows[] = {
+        {ICON_DICE, "Dice rolls", dice, method_cb, GO(UI_ENTROPY_DICE)},
+        {ICON_COINS, "Coin flips", coins, method_cb, GO(UI_ENTROPY_COINS)},
+        {ICON_KEYBOARD, "Draw words", draw, draw_cb, nullptr},
+        {ICON_SHIELD, "SeedKeeper new", "Generated on the card", sk_new_cb, nullptr},
+        {ICON_WALLET, "SeedKeeper load", "From a card backup", sk_load_cb, nullptr},
+    };
+    for (int i = 0; i < 5; i++) {
+        if (i) divider(c, i * STEP - 1);
+        lv_obj_t *r = list_row(c, rows[i].icon, rows[i].title, rows[i].sub, rows[i].cb, rows[i].ud);
+        lv_obj_set_height(r, RH);
+        lv_obj_align(r, LV_ALIGN_TOP_MID, 0, i * STEP);
+    }
     show(scr);
 }
 
@@ -3363,6 +3393,7 @@ static void build_backup_warning() {
     lv_obj_align(icon_badge(scr, ICON_WARNING, AMBER, AMBER_DIM, 64), LV_ALIGN_TOP_MID, 0, 36);
     lv_obj_align(text(scr, child_out ? "Keep it private" : "Keep it offline", &rethink_24, TEXT), LV_ALIGN_TOP_MID, 0, 118);
     lv_obj_align(para(scr, child_out ? "Anyone with this QR can take the child's bitcoin.\nScan it only with the wallet you'll use."
+                           : backup_kind == 4 ? "Anyone with this card can spend your bitcoin.\nKeep the card safe and never write the PIN on it."
                            : backup_kind == 3 ? "Anyone with these dots can take your bitcoin.\nNever photograph them or draw them anywhere else."
                            : backup_kind == 2 ? "Anyone with these numbers can take your bitcoin.\nNever photograph them or type them anywhere else."
                            : backup_kind == 1 ? "Anyone with this QR can take your bitcoin.\nNever photograph it or scan it anywhere else."
@@ -3375,7 +3406,8 @@ static void build_backup_warning() {
                 : backup_menu ? btn_ghost(scr, "Cancel", go_cb, GO(UI_BACKUP_OPTIONS), TEXT)
                               : btn_ghost(scr, "Discard", backup_cancel_cb, nullptr, TEXT),
                 btn_primary(scr, "I understand", go_cb,
-                            GO(child_out ? UI_CHILD_QR : backup_kind == 3 ? UI_BACKUP_PUNCH_INTRO : backup_kind == 2 ? UI_BACKUP_NUMBERS
+                            GO(child_out ? UI_CHILD_QR : backup_kind == 4 ? UI_SK_LABEL
+                               : backup_kind == 3 ? UI_BACKUP_PUNCH_INTRO : backup_kind == 2 ? UI_BACKUP_NUMBERS
                                : backup_kind == 1 ? UI_BACKUP_QR : UI_BACKUP_WORDS)));
     show(scr);
 }
@@ -3663,24 +3695,26 @@ static void build_backup_options() {
     lv_obj_t *scr = screen();
     backup_kind = 0;
     topbar(scr, "Back up", backup_exit_cb);
-    const int RH = 58;
+    const int RH = 52, STEP = RH + 1;
     struct Row { const char *icon, *title, *sub; lv_event_cb_t cb; };
     const Row rows[] = {
         {ICON_SIGN, "Words", "On paper or in metal", backup_words_cb},
         {ICON_QR, "SeedQR", "Copy it onto a card", backup_existing_cb},
         {ICON_HASH, "Word numbers", "For a metal backup", backup_numbers_cb},
         {ICON_WASHER, "Hole punch", "Dots in steel washers", backup_punch_cb},
+        {ICON_SHIELD, "SeedKeeper", "Save to a card", sk_save_cb},
     };
-    const int n = 4;
-    lv_obj_t *c = card(scr, CW, n * RH + n - 1);
+    const bool sk = backup_existing && wallet_has_seed();
+    const int n = sk ? 5 : 4;
+    lv_obj_t *c = card(scr, CW, n * STEP - 1);
     lv_obj_set_style_pad_all(c, 0, 0);
     lv_obj_set_style_clip_corner(c, true, 0);
-    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, BAR + 8);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, BAR + 2);
     for (int i = 0; i < n; i++) {
-        if (i) divider(c, i * (RH + 1) - 1);
+        if (i) divider(c, i * STEP - 1);
         lv_obj_t *r = list_row(c, rows[i].icon, rows[i].title, rows[i].sub, rows[i].cb, nullptr);
         lv_obj_set_height(r, RH);
-        lv_obj_align(r, LV_ALIGN_TOP_MID, 0, i * (RH + 1));
+        lv_obj_align(r, LV_ALIGN_TOP_MID, 0, i * STEP);
     }
     show(scr);
 }
@@ -4255,10 +4289,13 @@ static void fee_warning(char *out, size_t cap, uint64_t send) {
 
 static void build_psbt_overview() {
     lv_obj_t *scr = screen();
+    const bool uni = review.has_unified;
     if (review.ms_m) {   // from the multisig wallet: "2 OF 3"
         char ms[16];
         snprintf(ms, sizeof(ms), "%d OF %d", review.ms_m, review.ms_n);
         topbar(scr, "Review", discard_psbt_cb, ms, ACCENT, ACCENT_DIM);
+    } else if (uni) {
+        topbar(scr, "Review", discard_psbt_cb, "UNIFIED|ALL", ACCENT, ACCENT_DIM);
     } else {
         topbar(scr, "Review", discard_psbt_cb);
     }
@@ -4280,12 +4317,13 @@ static void build_psbt_overview() {
     // Amber if some of it is far down its list: its address screen says why.
     bool far_change = false;
     for (int i = 0; i < review.n_outputs; i++) far_change = far_change || (review.outputs[i].is_change && review.outputs[i].far);
-    const KvRow rows[] = {
-        {nrec == 1 ? "Recipient" : "Recipients", rec, TEXT, false},
-        {"Fee", fee, fee_color(TEXT), true},
-        {"Change", review.change ? chg : "None", review.change ? (far_change ? AMBER : GREEN) : TEXT_3, true},
-    };
-    kv_card(scroll_area(scr, BAR + 92), rows, 3);
+    KvRow rows[4];
+    int nrows = 0;
+    rows[nrows++] = {nrec == 1 ? "Recipient" : "Recipients", rec, TEXT, false};
+    if (uni) rows[nrows++] = {"Sighash", "UNIFIED|ALL", ACCENT, true};
+    rows[nrows++] = {"Fee", fee, fee_color(TEXT), true};
+    rows[nrows++] = {"Change", review.change ? chg : "None", review.change ? (far_change ? AMBER : GREEN) : TEXT_3, true};
+    kv_card(scroll_area(scr, BAR + 92), rows, nrows);
 
     out_index = 0;
     place_bottom(btn_primary(scr, "Check addresses", go_cb, GO(UI_PSBT_OUTPUT)));
@@ -4846,6 +4884,731 @@ static void build_multisig() {
     show(scr);
 }
 
+
+// ---------------------------------------------------------------- home menu / power off
+static void home_poweroff_cb(lv_event_t *) {
+    power_off_back = UI_HOME_MENU;
+    ui_goto(UI_POWER_OFF);
+}
+static void home_seedkeeper_cb(lv_event_t *) { ui_goto(UI_SK_HUB); }
+
+static void build_home_menu() {
+    lv_obj_t *scr = screen();
+    topbar(scr, "Menu", to_home_cb);
+    const int RH = 52, STEP = RH + 1;
+    lv_obj_t *c = card(scr, CW, 2 * STEP - 1);
+    lv_obj_set_style_pad_all(c, 0, 0);
+    lv_obj_set_style_clip_corner(c, true, 0);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, BAR + 2);
+    lv_obj_t *r1 = list_row(c, ICON_CLOSE, "Power off", "Wipe and shut down", home_poweroff_cb, nullptr);
+    lv_obj_set_height(r1, RH);
+    lv_obj_align(r1, LV_ALIGN_TOP_MID, 0, 0);
+    divider(c, STEP - 1);
+    lv_obj_t *r2 = list_row(c, ICON_SHIELD, "SeedKeeper", "Card maintenance", home_seedkeeper_cb, nullptr);
+    lv_obj_set_height(r2, RH);
+    lv_obj_align(r2, LV_ALIGN_TOP_MID, 0, STEP);
+    lv_obj_align(para(scr, "Analyze device and settings are planned for later.", &inter_13, TEXT_3),
+                 LV_ALIGN_TOP_MID, 0, BAR + 2 + 2 * STEP + 14);
+    show(scr);
+}
+
+static void power_off_cancel_cb(lv_event_t *) { ui_goto(power_off_back); }
+static void power_off_confirm_cb(lv_event_t *) {
+    psbt_clear();
+    multisig_clear();
+    wallet_wipe();
+    loaded_child[0] = 0;
+    sk_card_ui_close();
+    new_seed_wipe();
+    platform_backlight(0);
+    platform_power_off();
+}
+static void build_power_off() {
+    lv_obj_t *scr = screen();
+    lv_obj_align(icon_badge(scr, ICON_CLOSE, RED, RED_DIM, 64), LV_ALIGN_TOP_MID, 0, 44);
+    lv_obj_align(text(scr, "Power off?", &rethink_24, TEXT), LV_ALIGN_TOP_MID, 0, 126);
+    lv_obj_align(para(scr, "The seed is forgotten and the phone shuts down. Load it from your backup next time."),
+                 LV_ALIGN_TOP_MID, 0, 162);
+    bottom_pair(btn_ghost(scr, "Cancel", power_off_cancel_cb, nullptr, TEXT),
+                btn_danger(scr, "Power off", power_off_confirm_cb));
+    show(scr);
+}
+
+// ---------------------------------------------------------------- SeedKeeper card UI
+enum SkFlow {
+    SK_FLOW_NONE = 0,
+    SK_FLOW_LOAD,
+    SK_FLOW_NEW,
+    SK_FLOW_SAVE,
+    SK_FLOW_HUB_LIST,
+    SK_FLOW_HUB_INFO,
+    SK_FLOW_HUB_DELETE,
+    SK_FLOW_HUB_IDENTIFY,
+};
+static SkFlow sk_flow = SK_FLOW_NONE;
+static int sk_step;
+static UiScreen sk_pin_back = UI_NEW_SEED;
+static UiScreen sk_error_back = UI_NEW_SEED;
+static UiScreen sk_text_back_screen = UI_HOME;
+static char sk_pin[SEEDKEEPER_PIN_MAX + 1];
+static char sk_pin_disp[SEEDKEEPER_PIN_MAX + 3];
+static char sk_pin_title[24] = "SeedKeeper PIN";
+static char sk_label_buf[SEEDKEEPER_MAX_LABEL + 1];
+static bool sk_label_inited;
+static int sk_label_layer;
+static char sk_label_disp[SEEDKEEPER_MAX_LABEL + 16];
+static char sk_err_text[96];
+static char sk_text_title[32];
+static char sk_text_body[1024];
+static kern_seedkeeper_header_t sk_headers[32];
+static size_t sk_header_count;
+static int sk_mnemonic_idx[32];
+static size_t sk_mnemonic_count;
+static int sk_selected = -1;
+static uint16_t sk_delete_id;
+static uint16_t sk_saved_id;
+static lv_timer_t *sk_timer;
+static lv_obj_t *sk_pin_lbl, *sk_pin_hint;
+static lv_obj_t *sk_label_field, *sk_label_kb;
+
+static void sk_card_ui_close() {
+    if (sk_timer) { lv_timer_delete(sk_timer); sk_timer = nullptr; }
+    sk_card_close();
+    secure_zero(sk_pin, sizeof(sk_pin));
+    secure_zero(sk_pin_disp, sizeof(sk_pin_disp));
+}
+
+static void sk_fail(const char *msg, UiScreen back) {
+    snprintf(sk_err_text, sizeof(sk_err_text), "%s", msg && msg[0] ? msg : "Card error");
+    sk_error_back = back;
+    ui_goto(UI_SK_ERROR);
+}
+
+static const char *sk_type_name(uint8_t type) {
+    switch (type) {
+        case SEEDKEEPER_TYPE_MASTERSEED: return "Masterseed";
+        case SEEDKEEPER_TYPE_BIP39_MNEMONIC: return "BIP39 mnemonic";
+        case SEEDKEEPER_TYPE_PASSWORD: return "Password";
+        case SEEDKEEPER_TYPE_DATA: return "Data";
+        case SEEDKEEPER_TYPE_DESCRIPTOR: return "Descriptor";
+        default: return "Unknown";
+    }
+}
+static const char *sk_subtype_name(uint8_t type, uint8_t sub) {
+    if (type == SEEDKEEPER_TYPE_MASTERSEED && sub == SEEDKEEPER_SUBTYPE_BIP39) return "BIP39";
+    return "-";
+}
+static const char *sk_rights_name(uint8_t rights) {
+    switch (rights & 0x03) {
+        case 0x01: return "Plaintext allowed";
+        case 0x02: return "Secure only";
+        default: return "Forbidden";
+    }
+}
+static void sk_header_label(const kern_seedkeeper_header_t *h, char *out, size_t cap) {
+    if (h->label_valid && h->label[0]) snprintf(out, cap, "%s", h->label);
+    else snprintf(out, cap, "Secret %04x", h->id);
+}
+
+// --- PIN keypad ------------------------------------------------------------
+static void sk_pin_refresh() {
+    size_t n = strlen(sk_pin), o = 0;
+    for (size_t i = 0; i < n; i++) sk_pin_disp[o++] = '*';
+    sk_pin_disp[o++] = '_';
+    sk_pin_disp[o] = 0;
+    if (sk_pin_lbl) lv_label_set_text_static(sk_pin_lbl, sk_pin_disp);
+}
+void ui_sk_pin_key(int k) {
+    if (ui_current() != UI_SK_PIN) return;
+    size_t n = strlen(sk_pin);
+    if (k < 0) { if (n) sk_pin[n - 1] = 0; }
+    else if (k <= 9 && n < SEEDKEEPER_PIN_MAX) { sk_pin[n] = char('0' + k); sk_pin[n + 1] = 0; }
+    if (sk_pin_hint) lv_obj_set_style_text_color(sk_pin_hint, TEXT_3, 0);
+    sk_pin_refresh();
+}
+static void sk_pin_digit_cb(lv_event_t *e) { ui_sk_pin_key((int)(intptr_t)lv_event_get_user_data(e)); }
+static void sk_pin_back_cb(lv_event_t *) {
+    UiScreen back = sk_pin_back;
+    ui_goto(back);
+}
+static void sk_pin_ok_cb(lv_event_t *) {
+    if (ui_current() != UI_SK_PIN) return;
+    size_t n = strlen(sk_pin);
+    if (n < SEEDKEEPER_PIN_MIN || n > SEEDKEEPER_PIN_MAX) {
+        if (sk_pin_hint) {
+            lv_label_set_text_fmt(sk_pin_hint, "PIN must be %d to %d digits",
+                                  SEEDKEEPER_PIN_MIN, SEEDKEEPER_PIN_MAX);
+            lv_obj_set_style_text_color(sk_pin_hint, RED, 0);
+        }
+        return;
+    }
+    sk_step = 0;
+    ui_goto(UI_SK_BUSY);
+}
+void ui_sk_pin_ok() { sk_pin_ok_cb(nullptr); }
+
+static void build_sk_pin() {
+    lv_obj_t *scr = screen();
+    topbar(scr, sk_pin_title, sk_pin_back_cb);
+    sk_pin_lbl = text(scr, "", &mono_26, TEXT);
+    lv_obj_align(sk_pin_lbl, LV_ALIGN_TOP_MID, 0, BAR + 4);
+    sk_pin_hint = text(scr, "Enter the card PIN", &inter_13, TEXT_3);
+    lv_obj_align(sk_pin_hint, LV_ALIGN_TOP_MID, 0, BAR + 40);
+    sk_pin_refresh();
+    const int GAP = 8, KW = (CW - 2 * GAP) / 3, KH = 40, Y0 = H - M - 4 * KH - 3 * GAP;
+    for (int i = 0; i < 9; i++) {
+        char d[2] = {char('1' + i), 0};
+        lv_obj_center(text(key_button(scr, M + (i % 3) * (KW + GAP), Y0 + (i / 3) * (KH + GAP), KW, KH,
+                                        sk_pin_digit_cb, i + 1), d, &mono_22, TEXT));
+    }
+    const int Y3 = Y0 + 3 * (KH + GAP);
+    lv_obj_center(text(key_button(scr, M, Y3, KW, KH, sk_pin_digit_cb, -1), "Del", &inter_15, TEXT));
+    lv_obj_center(text(key_button(scr, M + KW + GAP, Y3, KW, KH, sk_pin_digit_cb, 0), "0", &mono_22, TEXT));
+    lv_obj_t *ok = key_button(scr, M + 2 * (KW + GAP), Y3, KW, KH, sk_pin_ok_cb, 0);
+    lv_obj_set_style_bg_color(ok, TEXT, 0);
+    lv_obj_set_style_border_width(ok, 0, 0);
+    lv_obj_set_style_bg_color(ok, TEXT_2, LV_STATE_PRESSED);
+    lv_obj_center(text(ok, "OK", &inter_17_semi, BG));
+    show(scr);
+}
+
+// --- busy prompt -----------------------------------------------------------
+static void sk_busy_tick(lv_timer_t *t);
+static void build_sk_busy() {
+    lv_obj_t *scr = screen();
+    const char *title = "Tap the card";
+    const char *sub = "Hold it against the phone";
+    if (sk_flow == SK_FLOW_NEW) sub = "Generating a seed on the card";
+    else if (sk_flow == SK_FLOW_LOAD) sub = sk_step ? "Reading the secret" : "Reading the card";
+    else if (sk_flow == SK_FLOW_SAVE) sub = "Writing to the card";
+    else if (sk_flow == SK_FLOW_HUB_IDENTIFY) { title = "Tap the card"; sub = "Reading the card fingerprint"; }
+    else if (sk_flow == SK_FLOW_HUB_LIST) sub = "Listing secrets";
+    else if (sk_flow == SK_FLOW_HUB_INFO) sub = "Reading card status";
+    else if (sk_flow == SK_FLOW_HUB_DELETE) sub = "Deleting the secret";
+    lv_obj_align(icon_badge(scr, ICON_SHIELD, ACCENT, ACCENT_DIM, 64), LV_ALIGN_TOP_MID, 0, 52);
+    lv_obj_align(text(scr, title, &rethink_24, TEXT), LV_ALIGN_TOP_MID, 0, 138);
+    lv_obj_align(para(scr, sub), LV_ALIGN_TOP_MID, 0, 176);
+    lv_obj_align(para(scr, "Keep the card steady until it finishes.", &inter_13, TEXT_3),
+                 LV_ALIGN_TOP_MID, 0, 232);
+    show(scr);
+    if (sk_timer) lv_timer_delete(sk_timer);
+    sk_timer = lv_timer_create(sk_busy_tick, 80, nullptr);
+    lv_timer_set_repeat_count(sk_timer, 1);
+}
+
+// --- label entry (SeedKeeper save) ----------------------------------------
+static void sk_label_refresh() {
+    size_t n = strlen(sk_label_buf), o = 0;
+    const int cols = 18;
+    for (size_t i = 0; i <= n; i++) {
+        if (i && i % cols == 0) sk_label_disp[o++] = '\n';
+        sk_label_disp[o++] = i == n ? '_' : sk_label_buf[i];
+    }
+    sk_label_disp[o] = 0;
+    if (sk_label_field) lv_label_set_text_static(sk_label_field, sk_label_disp);
+}
+static void sk_label_set_layer(int layer) {
+    sk_label_layer = layer;
+    if (!sk_label_kb) return;
+    lv_buttonmatrix_set_map(sk_label_kb, pass_maps[layer]);
+    static lv_buttonmatrix_ctrl_t ctrl[36];
+    int b = 0;
+    const char *const *map = pass_maps[layer];
+    for (int i = 0; map[i][0]; i++) {
+        if (!strcmp(map[i], "\n")) continue;
+        bool key = map[i][1] != 0;
+        int c = !key ? 1 : !strcmp(map[i], "space") ? 4 : !strcmp(map[i], "OK") ? 2 | LV_BUTTONMATRIX_CTRL_CHECKED : 2;
+        c |= KB_CHAR;
+        ctrl[b++] = lv_buttonmatrix_ctrl_t(c);
+    }
+    lv_buttonmatrix_set_ctrl_map(sk_label_kb, ctrl);
+}
+void ui_sk_label_ok(const char *label) {
+    if (ui_current() != UI_SK_LABEL) return;
+    if (label) {
+        snprintf(sk_label_buf, sizeof(sk_label_buf), "%s", label);
+        if (strlen(sk_label_buf) > SEEDKEEPER_MAX_LABEL) sk_label_buf[SEEDKEEPER_MAX_LABEL] = 0;
+    }
+    if (!sk_label_buf[0]) snprintf(sk_label_buf, sizeof(sk_label_buf), "goldfish");
+    sk_card_ui_close();
+    sk_flow = SK_FLOW_SAVE;
+    sk_step = 0;
+    sk_pin_back = UI_SK_LABEL;
+    snprintf(sk_pin_title, sizeof(sk_pin_title), "SeedKeeper PIN");
+    ui_goto(UI_SK_PIN);
+}
+static void sk_label_kb_cb(lv_event_t *e) {
+    (void)e;
+    if (ui_current() != UI_SK_LABEL || kb_sliding) return;
+    uint32_t b = lv_buttonmatrix_get_selected_button(sk_label_kb);
+    if (b == LV_BUTTONMATRIX_BUTTON_NONE) return;
+    const char *k = lv_buttonmatrix_get_button_text(sk_label_kb, b);
+    if (!k) return;
+    size_t n = strlen(sk_label_buf);
+    if (!strcmp(k, "OK")) { ui_sk_label_ok(nullptr); return; }
+    if (!strcmp(k, "Del")) { if (n) sk_label_buf[n - 1] = 0; }
+    else if (!strcmp(k, "abc")) sk_label_set_layer(0);
+    else if (!strcmp(k, "ABC")) sk_label_set_layer(1);
+    else if (!strcmp(k, "123")) sk_label_set_layer(2);
+    else if (!strcmp(k, "#+=")) sk_label_set_layer(3);
+    else if (n < SEEDKEEPER_MAX_LABEL) {
+        char c = !strcmp(k, "space") ? ' ' : k[1] ? 0 : k[0];
+        if (c >= 0x20 && c <= 0x7E) { sk_label_buf[n] = c; sk_label_buf[n + 1] = 0; }
+    }
+    sk_label_refresh();
+}
+static void sk_label_back_cb(lv_event_t *) { ui_backup_options(); }
+static void build_sk_label() {
+    if (!sk_label_inited) {
+        char fp[9];
+        wallet_fingerprint_hex(fp);
+        snprintf(sk_label_buf, sizeof(sk_label_buf), "%s", fp[0] ? fp : "goldfish");
+        sk_label_inited = true;
+        sk_label_layer = 0;
+    }
+    lv_obj_t *scr = screen();
+    topbar(scr, "Card label", sk_label_back_cb);
+    lv_obj_align(para(scr, "Name this backup on the card. The seed fingerprint is the default.",
+                      &inter_13, TEXT_3), LV_ALIGN_TOP_MID, 0, BAR + 2);
+    lv_obj_t *f = card(scr, CW, 46);
+    lv_obj_set_style_pad_all(f, 5, 0);
+    lv_obj_align(f, LV_ALIGN_TOP_MID, 0, BAR + 40);
+    sk_label_field = text(f, "", &mono_16, TEXT, LV_TEXT_ALIGN_LEFT);
+    lv_label_set_long_mode(sk_label_field, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(sk_label_field, CW - 10);
+    lv_obj_align(sk_label_field, LV_ALIGN_TOP_LEFT, 0, 0);
+    sk_label_refresh();
+    sk_label_kb = lv_buttonmatrix_create(scr);
+    lv_obj_set_size(sk_label_kb, W, 4 * 44 + 8);
+    lv_obj_align(sk_label_kb, LV_ALIGN_BOTTOM_MID, 0, 0);
+    kb_style(sk_label_kb);
+    lv_obj_set_style_bg_color(sk_label_kb, TEXT, LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_text_color(sk_label_kb, BG, LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_bg_color(sk_label_kb, TEXT_2, LV_PART_ITEMS | LV_STATE_CHECKED | LV_STATE_PRESSED);
+    lv_obj_add_event_cb(sk_label_kb, sk_label_kb_cb, LV_EVENT_VALUE_CHANGED, nullptr);
+    sk_label_set_layer(sk_label_layer);
+    show(scr);
+}
+
+// --- card work -------------------------------------------------------------
+static void sk_run_busy() {
+    char err[96] = {0};
+    if (sk_flow == SK_FLOW_HUB_IDENTIFY) {
+        uint8_t fp[32];
+        bool is_new = false;
+        if (sk_card_identify(fp, &is_new, err, sizeof(err)) != 0) {
+            sk_fail(err, UI_SK_HUB);
+            return;
+        }
+        char w1[32], w2[32], w3[32], w4[32], hex[17];
+        sk_card_fingerprint_words(fp, w1, sizeof(w1), w2, sizeof(w2), w3, sizeof(w3), w4, sizeof(w4), hex);
+        snprintf(sk_text_title, sizeof(sk_text_title), "Card");
+        snprintf(sk_text_body, sizeof(sk_text_body),
+                 "%sCard fingerprint:\n%s %s %s %s\n\nCard ID:\n%s\n\nCheck the words match the card in your hand.",
+                 is_new ? "NEW CARD\n" : "", w1, w2, w3, w4, hex);
+        sk_text_back_screen = UI_SK_HUB;
+        ui_goto(UI_SK_TEXT);
+        return;
+    }
+
+    bool need_login = (sk_flow == SK_FLOW_LOAD && sk_step == 0) || sk_flow == SK_FLOW_NEW ||
+                      sk_flow == SK_FLOW_SAVE || sk_flow == SK_FLOW_HUB_LIST ||
+                      sk_flow == SK_FLOW_HUB_INFO;
+    if (need_login && !sk_card_logged_in()) {
+        if (sk_card_login(sk_pin, err, sizeof(err)) != 0) {
+            UiScreen back = (sk_flow == SK_FLOW_SAVE) ? UI_SK_PIN
+                            : (sk_flow == SK_FLOW_HUB_LIST || sk_flow == SK_FLOW_HUB_INFO) ? UI_SK_PIN
+                            : UI_SK_PIN;
+            sk_fail(err, back);
+            return;
+        }
+    }
+    if (sk_flow == SK_FLOW_LOAD) {
+        if (sk_step == 0) {
+            size_t count = sizeof(sk_headers) / sizeof(sk_headers[0]);
+            if (sk_card_list(sk_headers, &count, err, sizeof(err)) != 0) {
+                sk_fail(err, UI_SK_PIN);
+                return;
+            }
+            sk_header_count = count;
+            sk_mnemonic_count = 0;
+            for (size_t i = 0; i < count && i < sizeof(sk_headers) / sizeof(sk_headers[0]); i++) {
+                if (sk_headers[i].type == SEEDKEEPER_TYPE_MASTERSEED ||
+                    sk_headers[i].type == SEEDKEEPER_TYPE_BIP39_MNEMONIC)
+                    sk_mnemonic_idx[sk_mnemonic_count++] = (int)i;
+            }
+            if (sk_mnemonic_count == 0) {
+                sk_fail("No mnemonic backups on the card", UI_SK_PIN);
+                return;
+            }
+            if (sk_mnemonic_count == 1) {
+                sk_selected = sk_mnemonic_idx[0];
+                sk_step = 1;
+            } else {
+                ui_goto(UI_SK_LOAD_LIST);
+                return;
+            }
+        }
+        if (sk_step == 1) {
+            if (sk_selected < 0 || (size_t)sk_selected >= sk_header_count) {
+                sk_fail("No secret chosen", UI_SK_PIN);
+                return;
+            }
+            if (sk_card_load_secret(sk_headers[sk_selected].id, err, sizeof(err)) != 0) {
+                sk_fail(err, UI_SK_PIN);
+                return;
+            }
+            sk_card_ui_close();
+            ui_goto(UI_WALLET);
+            return;
+        }
+    }
+    if (sk_flow == SK_FLOW_NEW) {
+        SeedEntropy e;
+        if (sk_card_generate_seed(&e, err, sizeof(err)) != 0) {
+            sk_fail(err, UI_SK_PIN);
+            return;
+        }
+        pending = e;
+        seedqr_wipe(&e);
+        new_words = 24;
+        backup_existing = false;
+        backup_menu = false;
+        backup_kind = 0;
+        backup_cancel = UI_NEW_SEED;
+        ready_fp[0] = 0;
+        sk_card_ui_close();
+        ui_goto(UI_BACKUP_WARNING);
+        return;
+    }
+    if (sk_flow == SK_FLOW_SAVE) {
+        if (sk_card_save_loaded(sk_label_buf, &sk_saved_id, err, sizeof(err)) != 0) {
+            sk_fail(err, UI_SK_PIN);
+            return;
+        }
+        snprintf(sk_text_title, sizeof(sk_text_title), "Saved");
+        snprintf(sk_text_body, sizeof(sk_text_body),
+                 "Saved on the card as secret %04x.\n\nLabel: %s\n\nLoad it again with SeedKeeper load.",
+                 sk_saved_id, sk_label_buf);
+        sk_text_back_screen = UI_WALLET_OPTIONS;
+        ui_goto(UI_SK_TEXT);
+        return;
+    }
+    if (sk_flow == SK_FLOW_HUB_LIST) {
+        size_t count = sizeof(sk_headers) / sizeof(sk_headers[0]);
+        if (sk_card_list(sk_headers, &count, err, sizeof(err)) != 0) {
+            sk_fail(err, UI_SK_PIN);
+            return;
+        }
+        sk_header_count = count;
+        ui_goto(UI_SK_SECRETS);
+        return;
+    }
+    if (sk_flow == SK_FLOW_HUB_INFO) {
+        kern_seedkeeper_card_status_t st;
+        kern_seedkeeper_memory_status_t mem;
+        if (sk_card_info(&st, &mem, err, sizeof(err)) != 0) {
+            sk_fail(err, UI_SK_PIN);
+            return;
+        }
+        snprintf(sk_text_title, sizeof(sk_text_title), "Card");
+        snprintf(sk_text_body, sizeof(sk_text_body),
+                 "Protocol %u.%u\nApplet %u.%u\nSetup %s\nSecure channel %s\nPIN tries left %d\n\n"
+                 "Secrets %u\nMemory %u total, %u free\nLogs %d total, %d available",
+                 st.protocol_major, st.protocol_minor, st.applet_major, st.applet_minor,
+                 st.setup_done ? "done" : "not done", st.needs_secure_channel ? "required" : "off",
+                 st.pin_tries_left, mem.nb_secrets, mem.total_memory, mem.free_memory,
+                 mem.nb_logs_total, mem.nb_logs_avail);
+        sk_text_back_screen = UI_SK_HUB;
+        ui_goto(UI_SK_TEXT);
+        return;
+    }
+    if (sk_flow == SK_FLOW_HUB_DELETE) {
+        if (!sk_card_logged_in() && sk_card_relogin(err, sizeof(err)) != 0) {
+            sk_fail(err, UI_SK_HUB);
+            return;
+        }
+        if (sk_card_delete(sk_delete_id, err, sizeof(err)) != 0) {
+            sk_fail(err, UI_SK_HUB);
+            return;
+        }
+        snprintf(sk_text_title, sizeof(sk_text_title), "Deleted");
+        snprintf(sk_text_body, sizeof(sk_text_body), "Secret %04x was deleted from the card.", sk_delete_id);
+        sk_text_back_screen = UI_SK_HUB;
+        ui_goto(UI_SK_TEXT);
+        return;
+    }
+    sk_fail("Unknown card operation", UI_HOME);
+}
+
+static void sk_busy_tick(lv_timer_t *t) {
+    (void)t;
+    if (sk_timer == t) sk_timer = nullptr;
+    lv_timer_delete(t);
+    if (ui_current() != UI_SK_BUSY) return;
+    sk_run_busy();
+}
+
+// --- error / text result ---------------------------------------------------
+static void sk_error_back_cb(lv_event_t *) { ui_goto(sk_error_back); }
+static void build_sk_error() {
+    lv_obj_t *scr = screen();
+    lv_obj_align(icon_badge(scr, ICON_WARNING, RED, RED_DIM, 64), LV_ALIGN_TOP_MID, 0, 44);
+    lv_obj_align(text(scr, "Card error", &rethink_24, TEXT), LV_ALIGN_TOP_MID, 0, 126);
+    lv_obj_t *p = para(scr, sk_err_text);
+    lv_obj_align(p, LV_ALIGN_TOP_MID, 0, 166);
+    place_bottom(btn_primary(scr, "Back", sk_error_back_cb));
+    show(scr);
+}
+static void sk_text_done_cb(lv_event_t *) { ui_goto(sk_text_back_screen); }
+static void build_sk_text() {
+    lv_obj_t *scr = screen();
+    topbar(scr, sk_text_title, sk_text_done_cb);
+    lv_obj_t *area = scroll_area(scr, BAR + 6);
+    lv_obj_t *c = card(area, CW, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_all(c, 14, 0);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_t *p = text(c, sk_text_body, &inter_15, TEXT, LV_TEXT_ALIGN_LEFT);
+    lv_label_set_long_mode(p, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(p, CW - 28);
+    lv_obj_align(p, LV_ALIGN_TOP_LEFT, 0, 0);
+    place_bottom(btn_primary(scr, "Done", sk_text_done_cb));
+    show(scr);
+}
+
+// --- flows / screens -------------------------------------------------------
+static void sk_new_cb(lv_event_t *) {
+    if (wallet_has_seed()) return;
+    sk_card_ui_close();
+    sk_flow = SK_FLOW_NEW;
+    sk_step = 0;
+    sk_pin_back = UI_NEW_SEED;
+    snprintf(sk_pin_title, sizeof(sk_pin_title), "SeedKeeper PIN");
+    ui_goto(UI_SK_PIN);
+}
+static void sk_load_cb(lv_event_t *) {
+    if (wallet_has_seed()) return;
+    sk_card_ui_close();
+    sk_flow = SK_FLOW_LOAD;
+    sk_step = 0;
+    sk_selected = -1;
+    sk_pin_back = UI_NEW_SEED;
+    snprintf(sk_pin_title, sizeof(sk_pin_title), "SeedKeeper PIN");
+    ui_goto(UI_SK_PIN);
+}
+static void sk_save_cb(lv_event_t *) {
+    if (!wallet_has_seed()) return;
+    sk_label_inited = false;
+    backup_kind = 4;
+    backup_menu = true;
+    backup_cancel = UI_BACKUP_OPTIONS;
+    ui_goto(UI_BACKUP_WARNING);
+}
+
+void ui_sk_choose_secret(int row) {
+    if (ui_current() != UI_SK_LOAD_LIST) return;
+    if (row < 0 || (size_t)row >= sk_mnemonic_count) return;
+    sk_selected = sk_mnemonic_idx[row];
+    sk_step = 1;
+    ui_goto(UI_SK_BUSY);
+}
+static void sk_secret_row_cb(lv_event_t *e) {
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (ui_current() != UI_SK_LOAD_LIST || i < 0 || (size_t)i >= sk_mnemonic_count) return;
+    ui_sk_choose_secret(i);
+}
+
+static void build_sk_load_list() {
+    lv_obj_t *scr = screen();
+    topbar(scr, "Choose secret", to_new_seed_cb);
+    lv_obj_t *list = scroll_area(scr, BAR + 2);
+    lv_obj_set_style_pad_bottom(list, M - 4, 0);
+    if (sk_mnemonic_count == 0) {
+        lv_obj_align(para(list, "No mnemonic backups on the card."), LV_ALIGN_TOP_MID, 0, 20);
+        show(scr);
+        return;
+    }
+    const int RH = 52, STEP = RH + 1;
+    lv_obj_t *c = card(list, CW, (int)sk_mnemonic_count * STEP - 1);
+    lv_obj_set_style_pad_all(c, 0, 0);
+    lv_obj_set_style_clip_corner(c, true, 0);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, 0);
+    for (size_t k = 0; k < sk_mnemonic_count; k++) {
+        int i = sk_mnemonic_idx[k];
+        const kern_seedkeeper_header_t *h = &sk_headers[i];
+        char label[SEEDKEEPER_MAX_LABEL + 16], sub[48];
+        sk_header_label(h, label, sizeof(label));
+        snprintf(sub, sizeof(sub), "id %04x · %s", h->id, sk_type_name(h->type));
+        if (k) divider(c, (int)k * STEP - 1);
+        lv_obj_t *r = list_row(c, nullptr, label, sub, sk_secret_row_cb, (void *)(intptr_t)k);
+        lv_obj_set_height(r, RH);
+        lv_obj_align(r, LV_ALIGN_TOP_MID, 0, (int)k * STEP);
+    }
+    show(scr);
+}
+
+// --- maintenance hub -------------------------------------------------------
+static void sk_hub_identify_cb(lv_event_t *) {
+    sk_card_ui_close();
+    sk_flow = SK_FLOW_HUB_IDENTIFY;
+    sk_step = 0;
+    ui_goto(UI_SK_BUSY);
+}
+static void sk_hub_list_cb(lv_event_t *) {
+    if (sk_card_logged_in()) {
+        sk_flow = SK_FLOW_HUB_LIST;
+        sk_step = 0;
+        ui_goto(UI_SK_BUSY);
+        return;
+    }
+    sk_card_ui_close();
+    sk_flow = SK_FLOW_HUB_LIST;
+    sk_step = 0;
+    sk_pin_back = UI_SK_HUB;
+    snprintf(sk_pin_title, sizeof(sk_pin_title), "SeedKeeper PIN");
+    ui_goto(UI_SK_PIN);
+}
+static void sk_hub_info_cb(lv_event_t *) {
+    if (sk_card_logged_in()) {
+        sk_flow = SK_FLOW_HUB_INFO;
+        sk_step = 0;
+        ui_goto(UI_SK_BUSY);
+        return;
+    }
+    sk_card_ui_close();
+    sk_flow = SK_FLOW_HUB_INFO;
+    sk_step = 0;
+    sk_pin_back = UI_SK_HUB;
+    snprintf(sk_pin_title, sizeof(sk_pin_title), "SeedKeeper PIN");
+    ui_goto(UI_SK_PIN);
+}
+static void sk_hub_back_cb(lv_event_t *) { ui_goto(UI_HOME_MENU); }
+static void build_sk_hub() {
+    lv_obj_t *scr = screen();
+    topbar(scr, "SeedKeeper", sk_hub_back_cb);
+    const int RH = 52, STEP = RH + 1;
+    lv_obj_t *c = card(scr, CW, 3 * STEP - 1);
+    lv_obj_set_style_pad_all(c, 0, 0);
+    lv_obj_set_style_clip_corner(c, true, 0);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, BAR + 2);
+    struct Row { const char *icon, *title, *sub; lv_event_cb_t cb; };
+    const Row rows[] = {
+        {ICON_SHIELD, "Identify card", "Check the card fingerprint", sk_hub_identify_cb},
+        {ICON_WALLET, "Secrets", "List, inspect, delete", sk_hub_list_cb},
+        {ICON_HASH, "Card info", "Status and memory", sk_hub_info_cb},
+    };
+    for (int i = 0; i < 3; i++) {
+        if (i) divider(c, i * STEP - 1);
+        lv_obj_t *r = list_row(c, rows[i].icon, rows[i].title, rows[i].sub, rows[i].cb, nullptr);
+        lv_obj_set_height(r, RH);
+        lv_obj_align(r, LV_ALIGN_TOP_MID, 0, i * STEP);
+    }
+    lv_obj_align(para(scr, "Cards are trusted. Enter the PIN before tapping the card.", &inter_13, TEXT_3),
+                 LV_ALIGN_TOP_MID, 0, BAR + 2 + 3 * STEP + 12);
+    show(scr);
+}
+
+// hub secret list / properties / delete
+static void sk_secrets_back_cb(lv_event_t *) { ui_goto(UI_SK_HUB); }
+static void sk_secret_pick_cb(lv_event_t *e) {
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (ui_current() != UI_SK_SECRETS || i < 0 || (size_t)i >= sk_header_count) return;
+    sk_selected = i;
+    ui_goto(UI_SK_SECRET);
+}
+static void build_sk_secrets() {
+    lv_obj_t *scr = screen();
+    topbar(scr, "Secrets", sk_secrets_back_cb);
+    lv_obj_t *list = scroll_area(scr, BAR + 2);
+    lv_obj_set_style_pad_bottom(list, M - 4, 0);
+    if (sk_header_count == 0) {
+        lv_obj_align(para(list, "No secrets on the card."), LV_ALIGN_TOP_MID, 0, 20);
+        show(scr);
+        return;
+    }
+    const int RH = 52, STEP = RH + 1;
+    lv_obj_t *c = card(list, CW, (int)sk_header_count * STEP - 1);
+    lv_obj_set_style_pad_all(c, 0, 0);
+    lv_obj_set_style_clip_corner(c, true, 0);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, 0);
+    for (size_t k = 0; k < sk_header_count; k++) {
+        const kern_seedkeeper_header_t *h = &sk_headers[k];
+        char label[SEEDKEEPER_MAX_LABEL + 16], sub[48];
+        sk_header_label(h, label, sizeof(label));
+        snprintf(sub, sizeof(sub), "id %04x · %s", h->id, sk_type_name(h->type));
+        if (k) divider(c, (int)k * STEP - 1);
+        lv_obj_t *r = list_row(c, nullptr, label, sub, sk_secret_pick_cb, (void *)(intptr_t)k);
+        lv_obj_set_height(r, RH);
+        lv_obj_align(r, LV_ALIGN_TOP_MID, 0, (int)k * STEP);
+    }
+    show(scr);
+}
+static void sk_secrets_back_from_props_cb(lv_event_t *) { ui_goto(UI_SK_SECRETS); }
+static void sk_delete_confirmed() {
+    if (sk_selected < 0 || (size_t)sk_selected >= sk_header_count) return;
+    sk_delete_id = sk_headers[sk_selected].id;
+    sk_flow = SK_FLOW_HUB_DELETE;
+    sk_step = 0;
+    ui_goto(UI_SK_BUSY);
+}
+static void sk_delete_cb(lv_event_t *) {
+    if (sk_selected < 0 || (size_t)sk_selected >= sk_header_count) return;
+    const kern_seedkeeper_header_t *h = &sk_headers[sk_selected];
+    char label[SEEDKEEPER_MAX_LABEL + 16], body[220];
+    sk_header_label(h, label, sizeof(label));
+    snprintf(body, sizeof(body), "Secret %04x\n%s\n\nThis cannot be undone.", h->id, label);
+    ask("Delete secret?", body, "Delete", sk_delete_confirmed, true);
+}
+static void build_sk_secret() {
+    lv_obj_t *scr = screen();
+    topbar(scr, "Secret", sk_secrets_back_from_props_cb);
+    if (sk_selected < 0 || (size_t)sk_selected >= sk_header_count) {
+        lv_obj_align(para(scr, "Secret not found"), LV_ALIGN_TOP_MID, 0, 80);
+        show(scr);
+        return;
+    }
+    const kern_seedkeeper_header_t *h = &sk_headers[sk_selected];
+    char id[16], label[SEEDKEEPER_MAX_LABEL + 16], fp[2 * SEEDKEEPER_FINGERPRINT_SIZE + 1];
+    char plain[16], secure[16];
+    snprintf(id, sizeof(id), "%04x", h->id);
+    sk_header_label(h, label, sizeof(label));
+    for (size_t i = 0; i < SEEDKEEPER_FINGERPRINT_SIZE; i++)
+        snprintf(fp + 2 * i, sizeof(fp) - 2 * i, "%02x", h->fingerprint[i]);
+    snprintf(plain, sizeof(plain), "%u", h->export_nbplain);
+    snprintf(secure, sizeof(secure), "%u", h->export_nbsecure);
+    const KvRow rows[] = {
+        {"id", id, TEXT, false},
+        {"type", sk_type_name(h->type), TEXT, true},
+        {"subtype", sk_subtype_name(h->type, h->subtype), TEXT, true},
+        {"label", label, TEXT, true},
+        {"export", sk_rights_name(h->export_rights), TEXT, true},
+        {"plain exports", plain, TEXT, true},
+        {"secure exports", secure, TEXT, true},
+        {"fingerprint", fp, TEXT, true},
+    };
+    lv_obj_t *area = scroll_area(scr, BAR + 4);
+    lv_obj_t *card = kv_card(area, rows, sizeof(rows) / sizeof(rows[0]));
+    lv_obj_align(card, LV_ALIGN_TOP_MID, 0, 0);
+    place_bottom(btn_danger(scr, "Delete secret", sk_delete_cb));
+    show(scr);
+}
+
+
+
+// Scripted-flow entry points (same actions as the on-screen rows).
+void ui_sk_begin_load() { sk_load_cb(nullptr); }
+void ui_sk_begin_new() { sk_new_cb(nullptr); }
+void ui_sk_begin_save() { sk_save_cb(nullptr); }
+void ui_sk_hub_begin() { ui_goto(UI_SK_HUB); }
+void ui_sk_hub_identify() { sk_hub_identify_cb(nullptr); }
+void ui_sk_hub_list() { sk_hub_list_cb(nullptr); }
+void ui_sk_hub_info() { sk_hub_info_cb(nullptr); }
+void ui_sk_secret_open(int index) {
+    if (ui_current() != UI_SK_SECRETS || index < 0 || (size_t)index >= sk_header_count) return;
+    sk_selected = index;
+    ui_goto(UI_SK_SECRET);
+}
+
 // ---------------------------------------------------------------- navigation
 // Making or entering a seed: only while none is loaded.
 static bool seed_entry_screen(UiScreen s) {
@@ -5152,6 +5915,7 @@ static lv_obj_t *saver_part(lv_obj_t *o) {
     return o;
 }
 
+bool ui_screensaver_active() { return saver != nullptr; }
 void ui_screensaver(bool open) {
     if (open == (saver != nullptr)) return;
     if (!open) {
@@ -5219,9 +5983,30 @@ static void idle_tick(lv_timer_t *) {
     if (lv_display_get_inactive_time(nullptr) >= SAVER_IDLE_MS) ui_screensaver(true);
 }
 
+// Physical power button (Nexus main loop / simulator tests):
+// short press <400 ms fast-forwards the screensaver idle counter to 0 on
+// Home/Wallet (the normal saver path engages; a tap still wakes); long press
+// >=400 ms opens the PowerOff page from anywhere.  No lock/wipe on short press.
+void ui_power_button_short() {
+    if (saver) { ui_screensaver(false); return; }
+    if (current == UI_HOME || current == UI_WALLET) ui_screensaver(true);
+}
+void ui_power_button_long() {
+    if (current == UI_POWER_OFF) return;
+    power_off_back = current;
+    ui_goto(UI_POWER_OFF);
+}
+
 void ui_goto(UiScreen s) {
     ask_close();
     ui_screensaver(false);
+    if (sk_timer) { lv_timer_delete(sk_timer); sk_timer = nullptr; }
+    // A card session lives only inside its SeedKeeper result/list screens; a
+    // new PIN screen or any normal screen closes and scrubs it.
+    bool sk_keep = s == UI_SK_BUSY || s == UI_SK_LOAD_LIST || s == UI_SK_SECRETS ||
+                   s == UI_SK_SECRET || s == UI_SK_ERROR || s == UI_SK_TEXT;
+    if (!sk_keep)
+        sk_card_ui_close();
     if (ui_current() == UI_PAGE_REVIEW) page_review_y = lv_obj_get_scroll_y(page_review_list);
     // (Words found shows preview_buf: the photo, kept there; scanning stopped before it)
     // Reading words keeps the camera on: a camera just woken gave blank frames, and the
@@ -5243,9 +6028,15 @@ void ui_goto(UiScreen s) {
     if (s != UI_VERIFY_RESULT && verify_timer) { lv_timer_delete(verify_timer); verify_timer = nullptr; }
     if (s != UI_PAGE_READING && page_timer) { lv_timer_delete(page_timer); page_timer = nullptr; }
     if (s != UI_PSBT_SIGNED && anim_timer) { lv_timer_delete(anim_timer); anim_timer = nullptr; }
+    bool neutral = s == UI_HOME_MENU || s == UI_POWER_OFF || s == UI_SK_PIN ||
+                   s == UI_SK_BUSY || s == UI_SK_ERROR || s == UI_SK_TEXT ||
+                   s == UI_SK_LOAD_LIST || s == UI_SK_LABEL || s == UI_SK_HUB ||
+                   s == UI_SK_SECRETS || s == UI_SK_SECRET;
     bool no_seed_yet = s == UI_HOME || s == UI_UPDATE || s == UI_SCAN_SEED || seed_entry_screen(s);
-    if (!no_seed_yet && !backup_screen(s) && !wallet_has_seed()) s = UI_HOME;
-    if (no_seed_yet && wallet_has_seed()) { new_seed_wipe(); s = UI_WALLET; }
+    if (!neutral) {
+        if (!no_seed_yet && !backup_screen(s) && !wallet_has_seed()) s = UI_HOME;
+        if (no_seed_yet && wallet_has_seed()) { new_seed_wipe(); s = UI_WALLET; }
+    }
     current = s;
     orient(kb_landscape && (s == UI_ENTER_WORDS || s == UI_PASSPHRASE));
     switch (s) {
@@ -5291,6 +6082,17 @@ void ui_goto(UiScreen s) {
         case UI_PAGE_REVIEW: build_page_review(); break;
         case UI_PAGE_WORD: build_page_word(); break;
         case UI_UPDATE: build_update(); break;
+        case UI_HOME_MENU: build_home_menu(); break;
+        case UI_POWER_OFF: build_power_off(); break;
+        case UI_SK_PIN: build_sk_pin(); break;
+        case UI_SK_BUSY: build_sk_busy(); break;
+        case UI_SK_ERROR: build_sk_error(); break;
+        case UI_SK_TEXT: build_sk_text(); break;
+        case UI_SK_LOAD_LIST: build_sk_load_list(); break;
+        case UI_SK_LABEL: build_sk_label(); break;
+        case UI_SK_HUB: build_sk_hub(); break;
+        case UI_SK_SECRETS: build_sk_secrets(); break;
+        case UI_SK_SECRET: build_sk_secret(); break;
     }
     apply_backlight();
     loading_hide();   // after the build: Seed ready's PBKDF2 would otherwise count as the cover's fade time

@@ -172,10 +172,6 @@ class Device:
     def has_key(self, text):
         return any(w.kind == "key" and w.text == text and w.on for w in self.widgets())
 
-    def ring(self):
-        """How full the Scan seed shutter's ring is (0..100)."""
-        return int(next(w for w in self.widgets() if w.kind == "arc").text)
-
     def slide(self):
         """Slide the "Slide to sign" knob all the way."""
         s = next(w for w in self.widgets() if w.kind == "slider")
@@ -211,6 +207,14 @@ class Device:
     def show_page(self, path):
         """Hold a written page up to the camera; its picture file is also the still."""
         self.cmd("page %s" % path)
+
+    def shutter(self):
+        """Tap Scan seed's shutter: armed, the picture is taken once the view holds still."""
+        self._tap(self._find("label", "{CAMERA}"))
+
+    def ring(self):
+        """How full the Scan seed shutter's ring is (0..100)."""
+        return int(next(w for w in self.widgets() if w.kind == "arc").text)
 
     def look_away(self):
         self.cmd("camera")

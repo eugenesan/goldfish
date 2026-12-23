@@ -156,16 +156,16 @@ was left; every other screen is upright.
 
 Scan seed reads a handwritten backup, on any paper (plain, ruled, a printed card; one or more
 columns; numbered or not). A SeedQR is also read, as soon as it is in view. For written
-words, fit the page in view and hold still: after about 4 seconds with no QR
-finder pattern in view and at least 8 words found on the preview (checked at
-most twice a second), the device
-takes one picture; "Hold still" shows only from then until the camera is done.
-Under the preview sits a camera's shutter: while the view holds still, the
-shutter's ring fills; moving starts it over, and a ring that fills on no words says "No words found
-yet" until the view changes. For hands that can't hold still that long, a tap
-on the shutter, or anywhere on the preview, takes the picture at once. A status
+words, fit the page in view and tap the camera's shutter under the preview, or
+anywhere on the preview: nothing is taken before that tap, however long the
+view holds still. The tap arms the shutter and doesn't take the picture (the
+tap shakes the device): "Hold still" shows, the shutter's ring fills while the
+view holds still and starts over when it moves, and the picture is taken once
+it has held still for 0.7 seconds, or 3 seconds after the tap for hands that
+can't. A second tap calls it off. A tap with a QR finder pattern in view is
+ignored, and one that comes into view calls it off too. A status
 (a QR that isn't a seed, a picture that failed) takes the shutter's place until
-the view moves. It
+the view moves. The device
 then takes one picture and finds the words (`src/app/page_reader.cpp`: the paper's
 brightness, how dark the page's darkest strokes are (so a hard pencil or a thin pen
 still counts as ink, in a washed-out picture too), the photo's tilt, ruled and margin lines erased, the letter height (the median
@@ -198,9 +198,8 @@ shows the first picture with each word boxed (amber: a gap where a word should
 be) and how many there are, so a blurry, dark or badly framed picture is
 retaken before the slow part; the camera is done by then. More than 40 found
 is no seed (in dim light noise reads as ink and the rows break into dozens of
-narrow boxes): no picture is taken, and Scan seed stays live with "More light,
-fill the view" over the preview (if only the sharp still has that many, it
-goes back there with the same line). Read reads each strip
+narrow boxes): the picture is dropped, and Scan seed is live again with "More light,
+fill the view" over the preview. Read reads each strip
 as a whole word (`src/app/word_reader.cpp`: a small int8 network, 138k weights, trained on synthetic strips and words
 from AI-generated photos of written seeds by `handwriting/train_words.py` and exported by `handwriting/export_words.py`;
 see `handwriting/README.md`,
@@ -728,8 +727,10 @@ before finalizing the transaction. Coins are made up; nothing is broadcast.
 - Made-up rolls: counted dice and patterned coins warned only after the last
   one; Start over clears them, "I really rolled these" gives SeedSigner's
   words for them; fair rolls go straight on
-- Written words: a handwritten page held still on Scan seed is read without a
-  tap, and Retake waits for the view to change; a QR held still isn't
+- Written words: a handwritten page held still on Scan seed is read only
+  after a tap on the shutter or the picture, after Retake too; the tap arms
+  it, the picture waits for the view to hold still (3 seconds at most), and a
+  second tap calls it off
 - Forget: no SeedQR squares left in the QR reader and no written words left
   in LVGL's memory after Forget, after the seed loads, and after Back from the
   word list (the one suite that reads the simulator's memory, through `/proc`)

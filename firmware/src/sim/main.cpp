@@ -337,10 +337,10 @@ static int run_shots(const char *dir) {
     // The scan clip, one frame per 100 ms (2_scan_clip_NNN, made into 2_scan.webp;
     // three digits, as the clip runs past 100 frames and is put in order by name):
     // the empty desk, then a written backup sliding in until it is whole in view,
-    // held there until the shutter fires, the words found boxed, read, and the
+    // held there, the shutter tapped and its ring filling, the words found boxed, read, and the
     // list that ends on "Matches my backup".
     const char *card = "sim/samples/handwritten_page_demo.png";
-    setenv("SIM_CAMERA", card, 1);   // the sharper picture, once held still
+    setenv("SIM_CAMERA", card, 1);   // the sharper picture, once tapped and held still
     {
         int f = 0;
         char name[32];
@@ -354,14 +354,16 @@ static int run_shots(const char *dir) {
             shot();
             return true;
         };
-        // the empty desk: shorter than HOLD_GRACE_MS, so no ring on it yet
+        // the empty desk
         for (int i = 0; i < 2; i++) if (!frame(400)) { fprintf(stderr, "no %s\n", card); return 1; }
         for (int i = 17; i >= 0; i--) frame(260 * i * i / 400);   // eases in (from 20: off the edge before 17)
-        for (int i = 0; i < 29; i++) frame(0);                      // held in view, the ring nearly full
-        if (ui_current() != UI_SCAN_SEED) { fprintf(stderr, "the clip's page was read too soon\n"); return 1; }
-        // still held: the picture is taken and the words found are boxed. The
-        // file camera from here: the same view, and the only one with a still.
+        for (int i = 0; i < 10; i++) frame(0);                      // held in view
+        if (ui_current() != UI_SCAN_SEED) { fprintf(stderr, "the clip's page was read without a tap\n"); return 1; }
+        // the shutter: its ring fills, the picture is taken and the words found
+        // are boxed. The file camera from here: the same view, and the only one with a still.
         cam_override = false;
+        shot();
+        ui_shutter();
         for (int i = 0; i < 80 && ui_current() == UI_SCAN_SEED; i++) shot();
         if (ui_current() != UI_PAGE_FOUND) { fprintf(stderr, "no words found on the demo page (screen %d)\n", ui_current()); return 1; }
         for (int i = 0; i < 15; i++) shot();
@@ -695,7 +697,8 @@ static int run_shots(const char *dir) {
     setenv("SIM_CAMERA", "sim/samples/handwritten_page.png", 1);
     ui_goto(UI_SCAN_SEED);
     pump(300); save(dir, "51_scan_page");
-    pump(1850); save(dir, "51a_page_ring");   // held still: it starts by itself, the words found before the sharp picture
+    ui_shutter();
+    pump(400); save(dir, "51a_page_ring");   // armed: the ring fills while the view holds still
     for (int i = 0; i < 400 && ui_current() == UI_SCAN_SEED; i++) pump(20);   // hold still: the words, then the sharp picture
     pump(300); save(dir, "51b_page_found");
     if (!ui_page_found_read()) { fprintf(stderr, "no words found (screen %d)\n", ui_current()); return 1; }

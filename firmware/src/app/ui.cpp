@@ -520,11 +520,11 @@ static_assert(sizeof(preview_buf) >= WR_LEND_BYTES, "the word reader's loan does
 static lv_image_dsc_t preview_dsc;
 static lv_obj_t *preview_img, *scan_msg, *scan_sub, *scan_bar;
 static lv_obj_t *scan_hints;   // what the wallet scanner takes, until a status
-// Scan seed: a shutter under the picture, its ring filling while the view
-// holds still until the picture is taken by itself; a tap takes it now. A
-// tip over the picture says that no words were found; "Hold still" waits
-// for the camera's pictures (ui_page_read), when moving would spoil them. A
-// status (two lines) takes the shutter's place.
+// Scan seed: a shutter under the picture. A tap arms it: its ring fills while
+// the view holds still, then the picture is taken. A tip over the picture
+// says "Hold still" meanwhile, or why a picture was no use; the status "Hold
+// still" waits for the camera's pictures (ui_page_read), when moving would
+// spoil them. A status (two lines) takes the shutter's place.
 static lv_obj_t *shutter, *shutter_ring, *hold_tip;
 // Scan speed, per second: frames from the camera, QRs decoded, quirc's time
 // per frame (average and slowest). A long press on the preview shows it in
@@ -532,7 +532,7 @@ static lv_obj_t *shutter, *shutter_ring, *hold_tip;
 static lv_obj_t *scan_stats;
 static uint32_t st_t0, st_frames, st_codes, st_ms, st_max;
 static lv_timer_t *scan_timer;
-// SCAN_SEED: written words, read once the camera holds still on them, or a SeedQR, read as soon as it is seen
+// SCAN_SEED: written words, read once the shutter is tapped and the view holds still, or a SeedQR, read as soon as it is seen
 enum ScanMode { SCAN_SEED, SCAN_WALLET, SCAN_CONFIRM };
 static ScanMode scan_mode;
 // Scan QR starts with a short shutter, which keeps animated QRs on a screen
@@ -550,28 +550,21 @@ static UrDecoder ur_dec;
 static PsbtReview review;
 static int out_index;
 
-// Written words on Scan seed are read once the view has held still on them
-// for STEADY_MS (the sharper picture that follows needs the user still
-// anyway), or at a tap on the shutter or the picture. A QR never starts it
-// (any finder pattern seen restarts the wait, and a tap is ignored), but a
-// blurry one can look like words: Words found offers Retake.
-#define STEADY_MS 4000
-#define PROBE_MS 500        // at most this often: finding the words takes a while on the board
+// Written words on Scan seed are never read by themselves: a view at rest
+// says nothing about being ready. A tap on the shutter or the picture arms
+// it, and the picture is taken once the view has then held still for
+// ARM_STEADY_MS (the tap itself shakes the device; a picture at the tap
+// would be the blurred one), or after ARM_MAX_MS for hands that never hold
+// still. A second tap disarms. A QR never starts it (a tap is ignored while
+// a finder pattern is seen, and one seen disarms), but a blurry one can look
+// like words: Words found offers Retake.
+#define ARM_STEADY_MS 700
+#define ARM_MAX_MS 3000
 #define STEADY_DIFF 6       // mean change per pixel between frames (of 255) that counts as moving
-#define PAGE_MIN_WORDS 8
-#define HOLD_GRACE_MS 300   // a pause this short shows nothing: the pill only shows after it
 static uint8_t steady_ref[(PREV_W / 4) * (PREV_H / 4)];   // the last preview, small: a picture of the seed, wiped by scan_stop
 static bool steady_have;
-static uint32_t steady_since, last_probe;
-// hold_missed: the ring filled on no words; nothing more shows until the view moves.
-static bool hold_shown, hold_missed;
-static int hold_last = -1;   // the ring's fill as last drawn (0..100)
-// The view moved (no QR in it) since the last status: the status gives way to
-// the shutter again, even for a hand that never holds still.
-static bool view_moved;
-// Back from the page flow (Retake, Back, a failure): no new try until the
-// view changes, or the same picture would be taken again at once.
-static bool page_retake, page_armed;
+static bool armed;
+static uint32_t armed_at, steady_since;
 
 // camera_off false: just the preview stops (reading a page takes more pictures)
 static void scan_stop(bool camera_off = true) {
@@ -585,8 +578,7 @@ static void scan_stop(bool camera_off = true) {
     memset(preview_buf, 0, sizeof(preview_buf));
     memset(steady_ref, 0, sizeof(steady_ref));
     steady_have = false;
-    hold_shown = hold_missed = false;
-    hold_last = -1;
+    armed = false;
 }
 
 static bool starts_with_ci(const QrPayload &p, const char *s) {
@@ -603,8 +595,7 @@ static void scan_status(const char *msg, const char *sub, lv_color_t c) {
     if (scan_hints) lv_obj_add_flag(scan_hints, LV_OBJ_FLAG_HIDDEN);
     if (shutter) lv_obj_add_flag(shutter, LV_OBJ_FLAG_HIDDEN);
     if (hold_tip) lv_obj_add_flag(hold_tip, LV_OBJ_FLAG_HIDDEN);
-    hold_shown = false;   // a status ends the countdown: the next one is drawn from the start
-    view_moved = false;
+    if (armed) { armed = false; lv_arc_set_value(shutter_ring, 0); }   // a status ends the wait
     lv_obj_remove_flag(scan_msg, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(scan_sub, LV_OBJ_FLAG_HIDDEN);
     lv_label_set_text(scan_msg, msg);
@@ -768,19 +759,11 @@ static void handle_wallet_payload(QrPayload &p) {
 }
 
 static void handle_confirm_payload(QrPayload &p);
-static bool page_probe(const uint8_t *frame, int w, int h);
-static const char *const SEED_MISSED = "No words found yet";
 static const char *const SEED_CROWDED = "More light, fill the view";   // PAGE_CROWDED
-static const char *seed_miss = SEED_MISSED;   // why the last look found no words
 
 static bool cam_err;   // the scan screen is showing platform_camera_error()
 
-// The shutter, or a tap on the picture: take it now
 #define SHUTTER 64
-static void shutter_tap() {
-    if (scan_timer && !cam_err && !qrscan_finders() && !ui_page_read()) hold_missed = true;
-}
-
 // Scan seed's shutter in place of a status, and the tip over the picture (none: hidden)
 static void shutter_show(const char *tip) {
     lv_obj_add_flag(scan_msg, LV_OBJ_FLAG_HIDDEN);
@@ -789,30 +772,6 @@ static void shutter_show(const char *tip) {
     if (tip) lv_label_set_text(lv_obj_get_child(hold_tip, 0), tip);
     if (tip) lv_obj_remove_flag(hold_tip, LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(hold_tip, LV_OBJ_FLAG_HIDDEN);
-}
-
-// The shutter's ring on Scan seed, from how long the view has held still.
-static void hold_show() {
-    bool on = steady_have && page_armed && !hold_missed && !qrscan_finders() &&
-              lv_tick_elaps(steady_since) >= HOLD_GRACE_MS;
-    if (!on) {
-        // the countdown gone, or a miss or another status the view has since moved off
-        bool missed_shown = !lv_obj_has_flag(hold_tip, LV_OBJ_FLAG_HIDDEN) &&
-                            !strcmp(lv_label_get_text(lv_obj_get_child(hold_tip, 0)), seed_miss);
-        if (hold_shown || (!hold_missed && missed_shown) ||
-            (view_moved && lv_obj_has_flag(shutter, LV_OBJ_FLAG_HIDDEN))) {
-            hold_shown = false;
-            shutter_show(hold_missed ? seed_miss : nullptr);
-        }
-        if (hold_last) lv_arc_set_value(shutter_ring, hold_last = 0);
-        return;
-    }
-    uint32_t held = lv_tick_elaps(steady_since);
-    int pct = held >= STEADY_MS ? 100 : int((held - HOLD_GRACE_MS) * 100 / (STEADY_MS - HOLD_GRACE_MS));
-    if (pct != hold_last) lv_arc_set_value(shutter_ring, hold_last = pct);
-    if (hold_shown) return;
-    hold_shown = true;
-    shutter_show(nullptr);   // the ring alone: moving now only starts it over
 }
 
 // The preview's mean change per pixel since the last frame (also one with a
@@ -829,32 +788,55 @@ static int steady_step() {
     return diff / k;
 }
 
-// True once the view has held still on what looks like written words.
-static bool page_watch(const uint8_t *frame, int w, int h) {
-    uint32_t now = lv_tick_get();
-    int diff = steady_step();
-    if (diff < 0) { steady_since = now; return false; }
-    if (diff > STEADY_DIFF) page_armed = true;
-    if (diff > STEADY_DIFF && !qrscan_finders()) view_moved = true;
-    if (diff > STEADY_DIFF || qrscan_finders()) { steady_since = now; hold_missed = false; return false; }
-    if (!page_armed || now - steady_since < STEADY_MS || now - last_probe < PROBE_MS) return false;
-    last_probe = now;
-    if (page_probe(frame, w, h)) return true;
-    hold_missed = true;   // still probed every PROBE_MS: the camera may settle on them
-    // the reason can change between probes (the camera settling): show the latest
-    if (!hold_shown && strcmp(lv_label_get_text(lv_obj_get_child(hold_tip, 0)), seed_miss)) shutter_show(seed_miss);
-    return false;
+static void disarm() {
+    armed = false;
+    lv_arc_set_value(shutter_ring, 0);
+    shutter_show(nullptr);
+}
+
+// The shutter, or a tap on the picture: armed, and a second tap disarms
+void ui_shutter() {
+    if (ui_current() != UI_SCAN_SEED || !scan_timer || cam_err) return;
+    if (armed) { disarm(); return; }
+    if (qrscan_finders()) return;
+    armed = true;
+    armed_at = steady_since = lv_tick_get();
+    shutter_show("Hold still");
+}
+
+// A camera frame on Scan seed with no QR read. Armed: moving starts the
+// wait over. Not armed: a status or a tip the view has moved off (no QR in
+// it) gives way to the shutter again.
+static void view_watch() {
+    bool moved = steady_step() > STEADY_DIFF;
+    if (armed) {
+        if (qrscan_finders()) disarm();
+        else if (moved) steady_since = lv_tick_get();
+        return;
+    }
+    if (!moved || qrscan_finders()) return;
+    if (lv_obj_has_flag(shutter, LV_OBJ_FLAG_HIDDEN) || !lv_obj_has_flag(hold_tip, LV_OBJ_FLAG_HIDDEN)) shutter_show(nullptr);
+}
+
+// Armed, every tick (smoother than the camera's frames) once its frame, if
+// any, has been looked at: the ring, from how long the view has held still,
+// and the picture once it is full.
+static void armed_tick() {
+    uint32_t held = lv_tick_elaps(steady_since);
+    bool take = held >= ARM_STEADY_MS || lv_tick_elaps(armed_at) >= ARM_MAX_MS;
+    lv_arc_set_value(shutter_ring, take ? 100 : int(held * 100 / ARM_STEADY_MS));
+    if (take) ui_page_read();   // its status disarms, a picture or none
 }
 
 
 static void scan_tick(lv_timer_t *) {
     if (ask_scrim) return;   // a question over the scanner: wait for the answer
-    if (scan_mode == SCAN_SEED && !cam_err) hold_show();   // every tick: smoother than the camera's frames
     int w, h;
     const uint8_t *frame = platform_camera_frame(&w, &h);
     if (!frame) {
         const char *err = platform_camera_error();
         if (err && !cam_err) { scan_status("Camera error", err, RED); cam_err = true; }
+        if (armed) armed_tick();   // no new frame to judge: the wait goes on
         return;
     }
     if (cam_err) { scan_status("Camera is back", "Show the QR again", TEXT); cam_err = false; }
@@ -890,8 +872,10 @@ static void scan_tick(lv_timer_t *) {
         st_frames = st_codes = st_ms = st_max = 0;
     }
     if (!found) {
-        // read: this timer is gone now; no picture: its status stays until the view moves
-        if (scan_mode == SCAN_SEED && page_watch(frame, w, h) && !ui_page_read()) hold_missed = true;
+        if (scan_mode == SCAN_SEED) {
+            view_watch();   // first: this frame's movement or QR counts before the picture is decided
+            if (armed) armed_tick();
+        }
         return;
     }
     if (scan_mode == SCAN_SEED) { steady_step(); handle_seed_payload(p); }
@@ -907,7 +891,6 @@ static lv_timer_t *page_timer;
 static void scan_back_cb(lv_event_t *) {
     if (scan_mode == SCAN_SEED && page_timer) {   // finding the words: cancel, the live camera again
         page_flow_wipe();
-        page_retake = true;
         ui_goto(UI_SCAN_SEED);
         return;
     }
@@ -962,6 +945,7 @@ void ui_scan_zoom() {
 static void build_scan(ScanMode mode) {
     scan_mode = mode;
     cam_err = false;
+    armed = false;
     bool seed = mode == SCAN_SEED;
     platform_camera_long_exposure(seed);   // a seed holds still; animated QRs need a short shutter
     qr_assist = qr_zoomed = false;
@@ -999,9 +983,8 @@ static void build_scan(ScanMode mode) {
         else lv_obj_add_flag(scan_stats, LV_OBJ_FLAG_HIDDEN);
         if (scan_hints) lv_obj_add_flag(scan_hints, LV_OBJ_FLAG_HIDDEN);   // it would sit under the readout
     }, LV_EVENT_LONG_PRESSED, nullptr);
-    // Scan seed: a tap takes the picture now, for hands that can't hold still
-    // long enough for it to start by itself (a short tap: a long one is the readout)
-    if (seed) lv_obj_add_event_cb(preview_img, [](lv_event_t *) { shutter_tap(); }, LV_EVENT_SHORT_CLICKED, nullptr);
+    // Scan seed: a tap on the picture is the shutter too (a short tap: a long one is the readout)
+    if (seed) lv_obj_add_event_cb(preview_img, [](lv_event_t *) { ui_shutter(); }, LV_EVENT_SHORT_CLICKED, nullptr);
     zoom_chip = nullptr;
     if (!seed) {
         zoom_chip = chip(scr, "1x", TEXT, SURFACE);
@@ -1015,9 +998,6 @@ static void build_scan(ScanMode mode) {
     // a seed: a square as tall as the preview (a QR, or a written page, is still read anywhere in the picture)
     if (seed) corners(scr, W / 2, BAR + PREV_H / 2, PREV_H - 16, PREV_H - 16);
     else corners(scr, W / 2, BAR + PREV_H / 2, 150, 150);
-    page_armed = !page_retake;
-    page_retake = false;
-    last_probe = lv_tick_get();
 
     scan_msg = text(scr, prompts[mode], &inter_17_semi, TEXT, LV_TEXT_ALIGN_CENTER);
     lv_obj_align(scan_msg, LV_ALIGN_TOP_MID, 0, BAR + PREV_H + (seed ? 18 : 14));
@@ -1031,9 +1011,8 @@ static void build_scan(ScanMode mode) {
     lv_obj_align(scan_sub, LV_ALIGN_TOP_MID, 0, BAR + PREV_H + (seed ? 44 : 40));
     scan_hints = nullptr;
     shutter = hold_tip = nullptr;
-    hold_last = 0;   // a new, empty ring
     if (seed) {
-        // a camera's shutter: an accent disc in a ring that fills as the view holds still
+        // a camera's shutter: an accent disc in a ring that fills, once tapped, as the view holds still
         shutter = lv_obj_create(scr);
         lv_obj_remove_style_all(shutter);
         lv_obj_remove_flag(shutter, LV_OBJ_FLAG_SCROLLABLE);
@@ -1072,7 +1051,7 @@ static void build_scan(ScanMode mode) {
         lv_obj_add_event_cb(shutter, press, LV_EVENT_PRESSED, nullptr);
         lv_obj_add_event_cb(shutter, press, LV_EVENT_RELEASED, nullptr);
         lv_obj_add_event_cb(shutter, press, LV_EVENT_PRESS_LOST, nullptr);
-        lv_obj_add_event_cb(shutter, [](lv_event_t *) { shutter_tap(); }, LV_EVENT_CLICKED, nullptr);
+        lv_obj_add_event_cb(shutter, [](lv_event_t *) { ui_shutter(); }, LV_EVENT_CLICKED, nullptr);
         // the tip: a pill over the foot of the picture
         hold_tip = lv_obj_create(scr);
         lv_obj_remove_style_all(hold_tip);
@@ -2765,24 +2744,8 @@ static void page_make_slots() {
 
 static void page_fail(const char *msg, const char *sub) {
     page_flow_wipe();
-    page_retake = true;
     ui_goto(UI_SCAN_SEED);
     scan_status(msg, sub, AMBER);
-}
-
-// Does the camera's frame look like written words? Only how many are found
-// counts; the page itself is found again from the still.
-static bool page_probe(const uint8_t *frame, int w, int h) {
-    // The QR scanner's buffers make room for the page finder's (the heap holds
-    // one or the other); the next frame sets the scanner up again.
-    qrscan_free();
-    qr_w = qr_h = 0;
-    bool ok = page_find(frame, w, h, &page);
-    int found = 0;
-    for (int i = 0; ok && i < page.n; i++) found += !page.words[i].guessed && !page.words[i].unsure;
-    secure_zero(&page, sizeof(page));
-    seed_miss = found > PAGE_CROWDED ? SEED_CROWDED : SEED_MISSED;
-    return found >= PAGE_MIN_WORDS && found <= PAGE_CROWDED;
 }
 
 // Out of memory: which step, and the largest block left (found by trying),
@@ -2824,12 +2787,9 @@ static void page_tick(lv_timer_t *t) {
                 if (!page.words[cands[i].piece].guessed) lv_obj_set_style_border_color(page_boxes[i], TEXT_3, 0);
             }
             lv_refr_now(nullptr);   // each band holds the screen: show the boxes first
-        } else if (page_crowded) {   // the still had far more than the live look: the live camera again, and why
+        } else if (page_crowded) {   // far too many shapes for words: the live camera again, and why
             page_flow_wipe();
-            page_retake = true;
             ui_goto(UI_SCAN_SEED);
-            seed_miss = SEED_CROWDED;
-            hold_missed = true;
             shutter_show(SEED_CROWDED);
         } else { platform_camera_stop(); ui_goto(UI_PAGE_FOUND); }   // nothing found: the photo, to see why
         return;
@@ -2887,7 +2847,6 @@ static void page_tick(lv_timer_t *t) {
 // Back while reading, or Retake: stop, and take another picture.
 static void page_reading_back_cb(lv_event_t *) {
     page_flow_wipe();
-    page_retake = true;
     ui_goto(UI_SCAN_SEED);
 }
 

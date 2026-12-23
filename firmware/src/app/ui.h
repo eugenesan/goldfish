@@ -31,7 +31,7 @@
 //        (letters or word numbers)
 //   Passphrase, the other screen with a keyboard: Turn screen in its three dots' menu too;
 //        every other screen is upright
-//   Scan seed -> held still on written words (a photo of the backup)
+//   Scan seed -> the shutter, then held still on written words (a photo of the backup)
 //        -> (hold still: a second, sharper picture) -> Words found (the photo, each
 //        word boxed) -> Read (or Retake: back to Scan seed) -> Reading words -> Check words (12 or 24, from how many were found): the
 //        words in order, "?" where unread; tap one -> its picture -> Change /
@@ -59,7 +59,7 @@
 
 enum UiScreen {
     UI_HOME,
-    UI_SCAN_SEED,        // written words once held still (a SeedQR works too)
+    UI_SCAN_SEED,        // written words, the shutter then held still (a SeedQR works too)
     UI_WALLET,           // home once a seed is loaded: fingerprint, Scan QR, Wallet options
     UI_PASSPHRASE,       // BIP-39 passphrase keyboard, from Wallet options
     UI_WALLET_OPTIONS,
@@ -154,7 +154,8 @@ void ui_seed_use();
 // A row of Export child #n: the warning, then the child's QR or its words.
 enum ChildExport { CHILD_WORDS, CHILD_PHONE, CHILD_DEVICE };
 void ui_child_export(ChildExport how);
-bool ui_page_read();           // read the words on Scan seed now (it also starts by itself): false if there's no picture
+void ui_shutter();             // Scan seed's shutter: armed, the picture is taken once the view holds still; again: disarmed
+bool ui_page_read();           // take the picture on Scan seed now; false if there's none
 bool ui_page_found_read();     // "Read" on Words found: false if nothing was found
 int ui_page_count();           // words on the Check words list
 int ui_page_slot(int i);       // its word i (BIP-39 index), -1 if unread

@@ -68,6 +68,8 @@ def forget(dev):
 def read_demo_page(dev):
     dev.tap("Scan")
     dev.show_page(DEMO_PAGE)
+    dev.wait(300)
+    dev.shutter()
     dev.wait_for(lambda: dev.screen == "PAGE_FOUND", ms=8000, what="the words to be found")
     dev.wait(200)   # past the fade-in
     dev.tap("Read")

@@ -10,10 +10,12 @@
 #include <wally_crypto.h>
 #include <wally_psbt.h>
 #include <wally_psbt_members.h>
+#include <wally_script.h>
 #include <wally_transaction.h>
 #include <string>
 #include "../../src/app/multisig.h"
 #include "../../src/app/psbt_review.h"
+#include "../../src/app/unified_sighash.h"
 #include "../../src/app/ur.h"
 #include "../../src/app/wallet.h"
 #include "../fixtures/mixed_network_vectors.h"
@@ -1311,6 +1313,218 @@ static void check_mixed_network(const char *b64) {
 void test_mixed_network_mainnet_first() { check_mixed_network(MIXED_NET_MAIN_FIRST); }
 void test_mixed_network_testnet_first() { check_mixed_network(MIXED_NET_TEST_FIRST); }
 
+
+// ------------------------------------------------------------ unified sighash (0x21)
+static bool verify_unified_input(struct wally_psbt *before, const struct wally_map_item &sig,
+                                 size_t idx, const uint8_t *script_code, size_t code_len) {
+    struct wally_tx *tx = nullptr;
+    if (wally_psbt_get_global_tx_alloc(before, &tx) != WALLY_OK || !tx) return false;
+    size_t raw_len = 0;
+    bool ok = wally_tx_get_length(tx, 0, &raw_len) == WALLY_OK && raw_len > 0;
+    uint8_t *rawtx = ok ? (uint8_t *)malloc(raw_len) : nullptr;
+    size_t n = before->num_inputs;
+    ush_spent *spent = ok ? (ush_spent *)calloc(n, sizeof(*spent)) : nullptr;
+    ok = ok && rawtx && spent && wally_tx_to_bytes(tx, 0, rawtx, raw_len, &raw_len) == WALLY_OK;
+    for (size_t i = 0; ok && i < n; i++) {
+        const struct wally_tx_output *u = nullptr;
+        ok = wally_psbt_get_input_best_utxo(before, i, &u) == WALLY_OK && u;
+        if (ok) { spent[i].value = u->satoshi; spent[i].script = u->script; spent[i].script_len = u->script_len; }
+    }
+    uint8_t digest[32], compact[EC_SIGNATURE_LEN];
+    char err[64] = {0};
+    ok = ok && sig.value_len > 1 && sig.value[sig.value_len - 1] == 0x21 &&
+         ush_sighash(rawtx, raw_len, (unsigned)idx, 1, 0x21, script_code, code_len, spent, n,
+                     digest, err, sizeof(err)) == 0 &&
+         wally_ec_sig_from_der(sig.value, sig.value_len - 1, compact, sizeof(compact)) == WALLY_OK &&
+         wally_ec_sig_verify(sig.key, sig.key_len, digest, sizeof(digest), EC_FLAG_ECDSA, compact,
+                             sizeof(compact)) == WALLY_OK;
+    free(rawtx);
+    free(spent);
+    wally_tx_free(tx);
+    return ok;
+}
+
+void test_unified_sighash_single_signs_and_verifies() {
+    load_seed(SINGLESIG_MNEMONIC);
+    edit_psbt([](struct wally_psbt *p) {
+        TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_set_input_sighash(p, 0, 0x21));
+    });
+    struct wally_psbt *before = nullptr;
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_from_bytes(raw, raw_len, 0, &before));
+    PsbtReview r;
+    TEST_ASSERT_EQUAL(PSBT_OK, psbt_load(raw, raw_len, &r));
+    TEST_ASSERT_TRUE(r.has_unified);
+    TEST_ASSERT_EQUAL(1, psbt_sign());
+    static uint8_t out[8192];
+    size_t out_len = psbt_serialize(out, sizeof(out));
+    TEST_ASSERT_GREATER_THAN(0, out_len);
+    psbt_clear();
+    struct wally_psbt *after = nullptr;
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_from_bytes(out, out_len, 0, &after));
+    TEST_ASSERT_EQUAL(1, after->inputs[0].signatures.num_items);
+    const struct wally_map_item &sig = after->inputs[0].signatures.items[0];
+    uint8_t code[25];
+    size_t code_len = 0;
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_scriptpubkey_p2pkh_from_bytes(sig.key, sig.key_len, WALLY_SCRIPT_HASH160,
+                                                                   code, sizeof(code), &code_len));
+    TEST_ASSERT_TRUE(verify_unified_input(before, sig, 0, code, code_len));
+    wally_psbt_free(before);
+    wally_psbt_free(after);
+}
+
+void test_unified_sighash_multisig_signs_and_verifies() {
+    load_multisig(MS_PSBT);
+    edit_psbt([](struct wally_psbt *p) {
+        TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_set_input_sighash(p, 0, 0x21));
+    });
+    struct wally_psbt *before = nullptr;
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_from_bytes(raw, raw_len, 0, &before));
+    PsbtReview r;
+    TEST_ASSERT_EQUAL(PSBT_OK, psbt_load(raw, raw_len, &r));
+    TEST_ASSERT_TRUE(r.has_unified);
+    TEST_ASSERT_EQUAL(1, psbt_sign());
+    static uint8_t out[8192];
+    size_t out_len = psbt_serialize(out, sizeof(out));
+    TEST_ASSERT_GREATER_THAN(0, out_len);
+    psbt_clear();
+    struct wally_psbt *after = nullptr;
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_from_bytes(out, out_len, 0, &after));
+    TEST_ASSERT_EQUAL(1, after->inputs[0].signatures.num_items);
+    const struct wally_map_item &sig = after->inputs[0].signatures.items[0];
+    uint8_t ws[MS_MAX_WITNESS_SCRIPT];
+    size_t ws_len = 0;
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_get_input_witness_script(before, 0, ws, sizeof(ws), &ws_len));
+    TEST_ASSERT_TRUE(verify_unified_input(before, sig, 0, ws, ws_len));
+    wally_psbt_free(before);
+    wally_psbt_free(after);
+}
+
+// Two inputs on the same key: input 0 asks for UNIFIED|ALL, input 1 for the
+// default ALL. The custom path signs both; each trailing byte/digest matches.
+void test_unified_sighash_mixed_all_and_unified() {
+    load_seed(SINGLESIG_MNEMONIC);
+    const uint32_t path[] = {H + 84, H + 1, H, 0, 0};
+    uint8_t pub[33], ours[22], fp[4];
+    p2wpkh_at(path, pub, ours);
+    wallet_fingerprint(fp);
+    const uint8_t recipient[22] = {0x00, 20, 0x11};
+    struct wally_tx *prev = nullptr;
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_tx_init_alloc(2, 0, 1, 2, &prev));
+    const uint8_t prev_in[32] = {0x42};
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_tx_add_raw_input(prev, prev_in, sizeof(prev_in), 0, 0xfffffffd, nullptr, 0, nullptr, 0));
+    for (int i = 0; i < 2; i++)
+        TEST_ASSERT_EQUAL(WALLY_OK, wally_tx_add_raw_output(prev, 25000, ours, sizeof(ours), 0));
+    uint8_t txid[32];
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_tx_get_txid(prev, txid, sizeof(txid)));
+    struct wally_tx *tx = nullptr;
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_tx_init_alloc(2, 0, 2, 1, &tx));
+    for (uint32_t i = 0; i < 2; i++)
+        TEST_ASSERT_EQUAL(WALLY_OK, wally_tx_add_raw_input(tx, txid, sizeof(txid), i, 0xfffffffd, nullptr, 0, nullptr, 0));
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_tx_add_raw_output(tx, 49000, recipient, sizeof(recipient), 0));
+    struct wally_psbt *p = nullptr;
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_from_tx(tx, 0, 0, &p));
+    wally_tx_free(tx);
+    struct wally_tx_output *utxo = nullptr;
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_tx_output_init_alloc(25000, ours, sizeof(ours), &utxo));
+    for (size_t i = 0; i < 2; i++) {
+        TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_set_input_utxo(p, i, prev));
+        TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_set_input_witness_utxo(p, i, utxo));
+        TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_add_input_keypath(p, i, pub, sizeof(pub), fp, sizeof(fp), path, 5));
+    }
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_set_input_sighash(p, 0, 0x21));
+    wally_tx_output_free(utxo);
+    wally_tx_free(prev);
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_to_bytes(p, 0, raw, sizeof(raw), &raw_len));
+    wally_psbt_free(p);
+
+    struct wally_psbt *before = nullptr;
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_from_bytes(raw, raw_len, 0, &before));
+    PsbtReview r;
+    TEST_ASSERT_EQUAL(PSBT_OK, psbt_load(raw, raw_len, &r));
+    TEST_ASSERT_TRUE(r.has_unified);
+    TEST_ASSERT_EQUAL(2, psbt_sign());
+    static uint8_t out[8192];
+    size_t out_len = psbt_serialize(out, sizeof(out));
+    TEST_ASSERT_GREATER_THAN(0, out_len);
+    psbt_clear();
+    struct wally_psbt *after = nullptr;
+    TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_from_bytes(out, out_len, 0, &after));
+    TEST_ASSERT_EQUAL(2, after->num_inputs);
+    for (size_t i = 0; i < 2; i++) {
+        TEST_ASSERT_EQUAL(1, after->inputs[i].signatures.num_items);
+        const struct wally_map_item &sig = after->inputs[i].signatures.items[0];
+        if (i == 0) {
+            uint8_t code[25];
+            size_t code_len = 0;
+            TEST_ASSERT_EQUAL(WALLY_OK, wally_scriptpubkey_p2pkh_from_bytes(sig.key, sig.key_len, WALLY_SCRIPT_HASH160,
+                                                                           code, sizeof(code), &code_len));
+            TEST_ASSERT_TRUE(verify_unified_input(before, sig, 0, code, code_len));
+        } else {
+            TEST_ASSERT_EQUAL(WALLY_SIGHASH_ALL, sig.value[sig.value_len - 1]);
+            struct wally_tx *gtx = nullptr;
+            uint8_t code[25], hash[32], compact[EC_SIGNATURE_LEN];
+            size_t code_len = 0;
+            const struct wally_tx_output *u = nullptr;
+            TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_get_global_tx_alloc(before, &gtx));
+            TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_get_input_best_utxo(before, 1, &u));
+            TEST_ASSERT_EQUAL(WALLY_OK, wally_scriptpubkey_p2pkh_from_bytes(sig.key, sig.key_len, WALLY_SCRIPT_HASH160,
+                                                                           code, sizeof(code), &code_len));
+            TEST_ASSERT_EQUAL(WALLY_OK, wally_tx_get_btc_signature_hash(gtx, 1, code, code_len, u->satoshi,
+                                                                       WALLY_SIGHASH_ALL, WALLY_TX_FLAG_USE_WITNESS,
+                                                                       hash, sizeof(hash)));
+            TEST_ASSERT_EQUAL(WALLY_OK, wally_ec_sig_from_der(sig.value, sig.value_len - 1, compact, sizeof(compact)));
+            TEST_ASSERT_EQUAL(WALLY_OK, wally_ec_sig_verify(sig.key, sig.key_len, hash, sizeof(hash), EC_FLAG_ECDSA,
+                                                            compact, sizeof(compact)));
+            wally_tx_free(gtx);
+        }
+    }
+    wally_psbt_free(before);
+    wally_psbt_free(after);
+}
+
+void test_unified_false_amount_rejected() {
+    load_seed(SINGLESIG_MNEMONIC);
+    edit_psbt([](struct wally_psbt *p) {
+        TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_set_input_sighash(p, 0, 0x21));
+        const struct wally_tx_output *u = nullptr;
+        TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_get_input_best_utxo(p, 0, &u));
+        struct wally_tx_output bad;
+        TEST_ASSERT_EQUAL(WALLY_OK, wally_tx_output_init(u->satoshi + 1, u->script, u->script_len, &bad));
+        TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_set_input_witness_utxo(p, 0, &bad));
+    });
+    PsbtReview r;
+    TEST_ASSERT_EQUAL(PSBT_PARSE_FAILED, psbt_load(raw, raw_len, &r));
+    TEST_ASSERT_EQUAL(0, psbt_sign());
+    psbt_clear();
+}
+
+void test_unified_wrong_script_rejected() {
+    load_seed(SINGLESIG_MNEMONIC);
+    edit_psbt([](struct wally_psbt *p) {
+        TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_set_input_sighash(p, 0, 0x21));
+        uint8_t foreign[22] = {0x00, 20};
+        memset(foreign + 2, 0x11, 20);
+        struct wally_tx_output bad;
+        TEST_ASSERT_EQUAL(WALLY_OK, wally_tx_output_init(25000, foreign, sizeof(foreign), &bad));
+        TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_set_input_witness_utxo(p, 0, &bad));
+    });
+    PsbtReview r;
+    TEST_ASSERT_EQUAL(PSBT_PARSE_FAILED, psbt_load(raw, raw_len, &r));
+    TEST_ASSERT_EQUAL(0, psbt_sign());
+    psbt_clear();
+}
+
+void test_unified_without_all_rejected() {
+    load_seed(SINGLESIG_MNEMONIC);
+    edit_psbt([](struct wally_psbt *p) {
+        TEST_ASSERT_EQUAL(WALLY_OK, wally_psbt_set_input_sighash(p, 0, 0x20));
+    });
+    PsbtReview r;
+    TEST_ASSERT_EQUAL(PSBT_SIGHASH, psbt_load(raw, raw_len, &r));
+    TEST_ASSERT_EQUAL(0, psbt_sign());
+    psbt_clear();
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_review_matches_seedsigner);
@@ -1361,5 +1575,11 @@ int main() {
     RUN_TEST(test_fee_rate);
     RUN_TEST(test_fee_level);
     RUN_TEST(test_fee_base);
+    RUN_TEST(test_unified_sighash_single_signs_and_verifies);
+    RUN_TEST(test_unified_sighash_multisig_signs_and_verifies);
+    RUN_TEST(test_unified_sighash_mixed_all_and_unified);
+    RUN_TEST(test_unified_false_amount_rejected);
+    RUN_TEST(test_unified_wrong_script_rejected);
+    RUN_TEST(test_unified_without_all_rejected);
     return UNITY_END();
 }

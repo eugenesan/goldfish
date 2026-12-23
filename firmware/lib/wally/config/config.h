@@ -10,6 +10,7 @@
 #if defined(__GNUC__) || defined(__clang__)
 #define HAVE_INLINE_ASM 1
 #endif
+#define HAVE_EXPLICIT_BZERO 1
 
 #include "ccan_config.h"
 

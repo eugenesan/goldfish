@@ -11,10 +11,13 @@
 #include <wally_script.h>
 #include <wally_transaction.h>
 #include "multisig.h"
+#include "unified_sighash.h"
 #include "wallet.h"
 
 #define MAX_PATH_LEN 10
 #define MAX_CLAIMS 4                     // keypath entries with our fingerprint per input/output
+#define WALLY_SIGHASH_UNIFIED 0x20
+#define GF_SIGHASH_UNIFIED_ALL (WALLY_SIGHASH_UNIFIED | WALLY_SIGHASH_ALL)
 
 static struct wally_psbt *psbt;
 static bool reviewed_ok;                 // psbt_load returned PSBT_OK for it
@@ -34,7 +37,7 @@ const char *psbt_error_text(PsbtError e) {
         case PSBT_NOT_OUR_SEED: return "This transaction is for a different wallet. Scan the seed QR it belongs to.";
         case PSBT_NO_FINGERPRINT: return "Your wallet app has your key without its fingerprint. Add it again from Connect wallet.";
         case PSBT_UNSUPPORTED: return "Only native SegWit wallets are supported for now, single-key or multisig.";
-        case PSBT_SIGHASH: return "It asks for a sighash other than ALL. Use the default in your wallet app.";
+        case PSBT_SIGHASH: return "It asks for an unsupported sighash. Use ALL or UNIFIED|ALL in your wallet app.";
         case PSBT_TOO_MANY_OUTPUTS: return "It has over 16 outputs, too many for this screen. Pay fewer addresses at once.";
         case PSBT_TOO_BIG: return "It's too big for this signer. Select fewer coins in your wallet app to split it into smaller ones.";
         case PSBT_MISSING_AMOUNTS: return "Your wallet left out the input amounts, so the fee can't be checked.";
@@ -309,9 +312,11 @@ PsbtError psbt_load(const uint8_t *data, size_t len, PsbtReview *r) {
         if (i && testnet != r->testnet) return r->error = PSBT_MIXED_NETWORK;
         r->testnet = testnet;
 
-        // Anything but ALL leaves outputs or other inputs out of the signature,
-        // so what is shown here would not be what gets signed.
-        if (in.sighash != 0 && in.sighash != WALLY_SIGHASH_ALL) return r->error = PSBT_SIGHASH;
+        // ALL and UNIFIED|ALL (0x21) commit to every output and every input;
+        // anything else would leave shown data out of the signature.
+        if (in.sighash != 0 && in.sighash != WALLY_SIGHASH_ALL && in.sighash != GF_SIGHASH_UNIFIED_ALL)
+            return r->error = PSBT_SIGHASH;
+        if (in.sighash == GF_SIGHASH_UNIFIED_ALL) r->has_unified = true;
 
         // A finalized input keeps no partial signatures when serialized, so
         // the signed QR would carry nothing from us.
@@ -430,6 +435,153 @@ PsbtError psbt_load(const uint8_t *data, size_t len, PsbtReview *r) {
     return r->error;
 }
 
+// --- unified sighash (0x21) context -------------------------------------
+// The digest commits to every input's amount and scriptpubkey, so the PSBT
+// must carry a trustworthy best-utxo for all inputs (review checked them).
+struct UnifiedCtx {
+    uint8_t *raw;
+    size_t raw_len;
+    ush_spent *spent;
+    size_t n;
+};
+
+static void unified_ctx_free(UnifiedCtx *ctx) {
+    if (!ctx) return;
+    if (ctx->raw) secure_zero(ctx->raw, ctx->raw_len);
+    free(ctx->raw);
+    free(ctx->spent);
+    memset(ctx, 0, sizeof(*ctx));
+}
+
+static bool unified_ctx_build(const struct wally_psbt *psbt, const struct wally_tx *tx, UnifiedCtx *ctx) {
+    memset(ctx, 0, sizeof(*ctx));
+    size_t n = psbt->num_inputs;
+    if (!tx || !n) return false;
+    size_t len = 0;
+    if (wally_tx_get_length(tx, 0, &len) != WALLY_OK || !len) return false;
+    ctx->raw = (uint8_t *)malloc(len);
+    ctx->spent = (ush_spent *)calloc(n, sizeof(*ctx->spent));
+    ctx->n = n;
+    if (!ctx->raw || !ctx->spent) { unified_ctx_free(ctx); return false; }
+    if (wally_tx_to_bytes(tx, 0, ctx->raw, len, &ctx->raw_len) != WALLY_OK) {
+        unified_ctx_free(ctx);
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        const struct wally_tx_output *utxo = nullptr;
+        if (wally_psbt_get_input_best_utxo(psbt, i, &utxo) != WALLY_OK || !utxo) {
+            unified_ctx_free(ctx);
+            return false;
+        }
+        ctx->spent[i].value = utxo->satoshi;
+        ctx->spent[i].script = utxo->script;
+        ctx->spent[i].script_len = utxo->script_len;
+    }
+    return true;
+}
+
+// Make a v0 tx view for v2 PSBTs (like signatures_match_review does).
+static bool make_v0_tx_view(struct wally_psbt *p, struct wally_psbt **v0_out, const struct wally_tx **tx_out, int *err) {
+    *v0_out = nullptr;
+    const struct wally_tx *tx = p->tx;
+    if (p->version != WALLY_PSBT_VERSION_0) {
+        int e = wally_psbt_clone_alloc(p, 0, v0_out);
+        if (e == WALLY_OK) e = wally_psbt_set_version(*v0_out, 0, WALLY_PSBT_VERSION_0);
+        if (e != WALLY_OK) {
+            if (*v0_out) wally_psbt_free(*v0_out);
+            *v0_out = nullptr;
+            if (err) *err = e;
+            return false;
+        }
+        tx = (*v0_out)->tx;
+    }
+    *tx_out = tx;
+    if (!tx && err) *err = WALLY_ERROR;
+    return tx != nullptr;
+}
+
+// Claim-derived scriptCode (P2WPKH script for a P2WPKH input, the
+// descriptor's witness script for P2WSH) -- never a PSBT-carried script.
+static size_t review_script_code(const Claim &c, const struct wally_tx_output *utxo, uint8_t *out, size_t cap) {
+    if (utxo->script_len == WALLY_SCRIPTPUBKEY_P2WSH_LEN) return claim_witness_script(c, out, cap);
+    size_t n = 0;
+    if (wally_scriptpubkey_p2pkh_from_bytes(c.pubkey, c.pubkey_len, WALLY_SCRIPT_HASH160, out, cap, &n) != WALLY_OK)
+        return 0;
+    return n;
+}
+
+static bool custom_sign_all(int *err) {
+    struct wally_psbt *v0 = nullptr;
+    const struct wally_tx *tx = nullptr;
+    if (!make_v0_tx_view(psbt, &v0, &tx, err)) return false;
+    UnifiedCtx uctx;
+    memset(&uctx, 0, sizeof(uctx));
+    bool have_unified = false;
+    for (size_t i = 0; i < psbt->num_inputs; i++)
+        if (psbt->inputs[i].sighash == GF_SIGHASH_UNIFIED_ALL) have_unified = true;
+    if (have_unified && !unified_ctx_build(psbt, tx, &uctx)) {
+        if (v0) wally_psbt_free(v0);
+        if (err) *err = WALLY_ENOMEM;
+        return false;
+    }
+    uint8_t fp[4];
+    wallet_fingerprint(fp);
+    bool ok = true;
+    for (size_t i = 0; ok && i < psbt->num_inputs; i++) {
+        struct wally_psbt_input &in = psbt->inputs[i];
+        Claim claims[MAX_CLAIMS];
+        const size_t n_claims = find_claims(&in.keypaths, fp, claims);
+        const struct wally_tx_output *utxo = nullptr;
+        ok = n_claims > 0 && n_claims <= MAX_CLAIMS &&
+             wally_psbt_get_input_best_utxo(psbt, i, &utxo) == WALLY_OK && utxo;
+        const bool unified = in.sighash == GF_SIGHASH_UNIFIED_ALL;
+        const unsigned hash_type = unified ? GF_SIGHASH_UNIFIED_ALL : WALLY_SIGHASH_ALL;
+        for (size_t k = 0; ok && k < n_claims; k++) {
+            static uint8_t code[MAX_WITNESS_SCRIPT];   // static: RP2350 stack
+            const size_t code_len = review_script_code(claims[k], utxo, code, sizeof(code));
+            struct ext_key kd;
+            bool kd_ok = code_len &&
+                         bip32_key_from_parent_path(wallet_root(), claims[k].path, claims[k].path_len,
+                                                    BIP32_FLAG_KEY_PRIVATE | BIP32_FLAG_SKIP_HASH, &kd) == WALLY_OK &&
+                         memcmp(kd.pub_key, claims[k].pubkey, EC_PUBLIC_KEY_LEN) == 0 &&
+                         kd.priv_key[0] == BIP32_FLAG_KEY_PRIVATE;
+            uint8_t hash[SHA256_LEN];
+            if (!kd_ok) {
+                ok = false;
+            } else if (unified) {
+                char uerr[64] = {0};
+                if (ush_sighash(uctx.raw, uctx.raw_len, (unsigned)i, 1, hash_type, code, code_len,
+                                uctx.spent, uctx.n, hash, uerr, sizeof(uerr)) != 0)
+                    ok = false;
+            } else if (wally_tx_get_btc_signature_hash(tx, i, code, code_len, utxo->satoshi,
+                                                       WALLY_SIGHASH_ALL, WALLY_TX_FLAG_USE_WITNESS,
+                                                       hash, sizeof(hash)) != WALLY_OK) {
+                ok = false;
+            }
+            uint8_t compact[EC_SIGNATURE_LEN], der[EC_SIGNATURE_LEN + 16];
+            size_t der_len = 0;
+            if (ok && wally_ec_sig_from_bytes(kd.priv_key + 1, EC_PRIVATE_KEY_LEN, hash, sizeof(hash),
+                                              EC_FLAG_ECDSA | EC_FLAG_GRIND_R, compact, sizeof(compact)) != WALLY_OK)
+                ok = false;
+            if (ok && wally_ec_sig_to_der(compact, sizeof(compact), der, sizeof(der), &der_len) != WALLY_OK)
+                ok = false;
+            if (ok) {
+                der[der_len++] = (uint8_t)hash_type;
+                if (wally_psbt_input_add_signature(&in, claims[k].pubkey, claims[k].pubkey_len, der, der_len) !=
+                    WALLY_OK)
+                    ok = false;
+            }
+            secure_zero(&kd, sizeof(kd));
+            secure_zero(hash, sizeof(hash));
+            secure_zero(compact, sizeof(compact));
+            secure_zero(der, sizeof(der));
+        }
+    }
+    unified_ctx_free(&uctx);
+    if (v0) wally_psbt_free(v0);
+    return ok;
+}
+
 // Inputs carrying a signature for the key the PSBT claims for our seed. Other
 // signatures don't count: a cosigner may have signed a multisig PSBT first.
 static int inputs_signed_by_us() {
@@ -469,12 +621,24 @@ static bool signatures_match_review(int *err) {
         tx = v0->tx;
     }
     bool ok = tx != nullptr;
+    bool have_unified = false;
+    for (size_t i = 0; i < psbt->num_inputs; i++)
+        if (psbt->inputs[i].sighash == GF_SIGHASH_UNIFIED_ALL) have_unified = true;
+    UnifiedCtx uctx;
+    memset(&uctx, 0, sizeof(uctx));
+    if (ok && have_unified && !unified_ctx_build(psbt, tx, &uctx)) {
+        if (v0) wally_psbt_free(v0);
+        *err = WALLY_ERROR;
+        return false;
+    }
     for (size_t i = 0; ok && i < psbt->num_inputs; i++) {
         const struct wally_psbt_input &in = psbt->inputs[i];
         Claim claims[MAX_CLAIMS];
         const size_t n_claims = find_claims(&in.keypaths, fp, claims);
         const struct wally_tx_output *utxo = nullptr;
         ok = n_claims > 0 && n_claims <= MAX_CLAIMS && wally_psbt_get_input_best_utxo(psbt, i, &utxo) == WALLY_OK && utxo;
+        const bool unified = in.sighash == GF_SIGHASH_UNIFIED_ALL;
+        const uint32_t hash_type = unified ? GF_SIGHASH_UNIFIED_ALL : WALLY_SIGHASH_ALL;
         size_t signed_here = 0;
         for (size_t k = 0; ok && k < n_claims; k++) {
             size_t at = 0;
@@ -482,22 +646,28 @@ static bool signatures_match_review(int *err) {
             const struct wally_map_item &sig = in.signatures.items[at - 1];
             static uint8_t code[MAX_WITNESS_SCRIPT];                 // static: RP2350 stack
             uint8_t hash[SHA256_LEN], compact[EC_SIGNATURE_LEN];
-            size_t code_len = 0;
-            if (utxo->script_len == WALLY_SCRIPTPUBKEY_P2WSH_LEN)
-                code_len = claim_witness_script(claims[k], code, sizeof(code));
-            else if (wally_scriptpubkey_p2pkh_from_bytes(claims[k].pubkey, claims[k].pubkey_len, WALLY_SCRIPT_HASH160,
-                                                         code, sizeof(code), &code_len) != WALLY_OK)
-                code_len = 0;
-            ok = code_len && sig.value_len > 1 && sig.value[sig.value_len - 1] == WALLY_SIGHASH_ALL &&
-                 wally_tx_get_btc_signature_hash(tx, i, code, code_len, utxo->satoshi, WALLY_SIGHASH_ALL,
-                                                 WALLY_TX_FLAG_USE_WITNESS, hash, sizeof(hash)) == WALLY_OK &&
-                 wally_ec_sig_from_der(sig.value, sig.value_len - 1, compact, sizeof(compact)) == WALLY_OK &&
+            const size_t code_len = review_script_code(claims[k], utxo, code, sizeof(code));
+            bool digest_ok = false;
+            if (code_len && sig.value_len > 1 && sig.value[sig.value_len - 1] == (uint8_t)hash_type) {
+                if (unified) {
+                    char uerr[64] = {0};
+                    digest_ok = ush_sighash(uctx.raw, uctx.raw_len, (unsigned)i, 1, hash_type,
+                                            code, code_len, uctx.spent, uctx.n, hash, uerr,
+                                            sizeof(uerr)) == 0;
+                } else {
+                    digest_ok = wally_tx_get_btc_signature_hash(tx, i, code, code_len, utxo->satoshi,
+                                                                WALLY_SIGHASH_ALL, WALLY_TX_FLAG_USE_WITNESS,
+                                                                hash, sizeof(hash)) == WALLY_OK;
+                }
+            }
+            ok = digest_ok && wally_ec_sig_from_der(sig.value, sig.value_len - 1, compact, sizeof(compact)) == WALLY_OK &&
                  wally_ec_sig_verify(claims[k].pubkey, claims[k].pubkey_len, hash, sizeof(hash), EC_FLAG_ECDSA,
                                      compact, sizeof(compact)) == WALLY_OK;
             signed_here++;
         }
         ok = ok && signed_here > 0;      // every input carries our signature
     }
+    unified_ctx_free(&uctx);
     if (v0) wally_psbt_free(v0);
     return ok;
 }
@@ -508,7 +678,19 @@ static bool signatures_match_review(int *err) {
 int psbt_sign() {
     if (!psbt || !reviewed_ok || !wallet_has_seed()) return 0;
     if (signed_inputs) return signed_inputs;      // the key paths are gone: nothing more to sign
-    int ret = wally_psbt_sign_bip32(psbt, wallet_root(), EC_FLAG_GRIND_R);
+    bool have_unified = false;
+    for (size_t i = 0; i < psbt->num_inputs; i++)
+        if (psbt->inputs[i].sighash == GF_SIGHASH_UNIFIED_ALL) have_unified = true;
+    int ret = WALLY_OK;
+    if (have_unified) {
+        if (!custom_sign_all(&ret)) {
+            int e = ret;
+            psbt_clear();
+            return e == WALLY_ENOMEM ? -1 : 0;
+        }
+    } else {
+        ret = wally_psbt_sign_bip32(psbt, wallet_root(), EC_FLAG_GRIND_R);
+    }
     if (ret != WALLY_OK || !signatures_match_review(&ret)) {
         psbt_clear();                    // never hand out a signature over anything else
         return ret == WALLY_ENOMEM ? -1 : 0;

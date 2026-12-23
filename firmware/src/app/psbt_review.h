@@ -74,6 +74,7 @@ struct PsbtReview {
     uint32_t fee_rate;       // ₿/vB, estimated (see psbt_fee_rate)
     FeeLevel fee_level;
     int n_outputs;
+    bool has_unified;        // any input requests UNIFIED|ALL (0x21)
     PsbtOutput outputs[PSBT_MAX_OUTPUTS];
 };
 

@@ -44,6 +44,7 @@ env.Append(CPPPATH=[  # noqa: F821
 env.Append(CPPDEFINES=[  # noqa: F821
     "SEEDKEEPER_SECURE_CHANNEL=1",
     "KERN_NFC_BACKEND_MOCK=1",
+    "GOLDFISH_USE_PSA=1",
 ])
 
 use_pcsc = os.environ.get("GOLDFISH_NEXUS_PCSC", "0") == "1"

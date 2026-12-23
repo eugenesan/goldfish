@@ -18,11 +18,16 @@ concurrency:
 permissions:
   contents: read
 
+# The tauri-cli that packages the .dmg and the .deb: companion-release.yml's.
+env:
+  TAURI_CLI_VERSION: 2.12.6
+
 jobs:
   # The release builds Dove for macOS and Windows too; this keeps their camera
   # and drive code compiling. Nothing here can try a real camera.
-  # TODO: package and upload these builds too (.dmg, setup .exe), as
-  # build-linux below does, once someone is going to try them.
+  # TODO: package and upload the Windows build too (setup .exe), as the
+  # macOS steps here and build-linux below do, once someone is going to
+  # try it.
   build:
     name: Companion builds on ${{ matrix.os }}
     strategy:
@@ -50,15 +55,53 @@ jobs:
       - name: Check macOS library dependencies
         if: runner.os == 'macOS'
         run: ../check-macos-libs.sh target/debug/goldfish-companion
+      # A .dmg of this commit, to try a change on a Mac without building it:
+      # it's under Artifacts on the run's page. For testing, not a release
+      # (no attestation): for Intel and Apple silicon like the release's, and
+      # like it signed with Alby's Developer ID and notarized wherever the run
+      # has the APPLE_* secrets: on master and on a PR from a branch of this
+      # repository. GitHub gives none to a PR from a fork or from Dependabot;
+      # there it is signed ad hoc ("-"), and macOS refuses to open it until
+      # its quarantine mark is taken off.
+      # tauri-cli takes minutes to compile and only changes with its version.
+      - if: runner.os == 'macOS'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-tauri
+          key: tauri-cli-${{ runner.os }}-${{ env.TAURI_CLI_VERSION }}
+      - name: Package the .dmg
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_USERNAME }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE" ]; then
+            export APPLE_SIGNING_IDENTITY="Developer ID Application: Alby Inc."
+          else
+            echo "No APPLE_* secrets in this run: signing ad hoc"
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            export APPLE_SIGNING_IDENTITY=-
+          fi
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo tauri --version | grep -qx "tauri-cli $TAURI_CLI_VERSION" ||
+            cargo install tauri-cli --version "$TAURI_CLI_VERSION" --locked --force
+          cargo tauri build --ci --bundles dmg --target universal-apple-darwin -- --locked
+      - if: runner.os == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dove-macos-dmg
+          path: companion/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
 
   # A .deb of this commit, to try a change without building it: it's under
   # Artifacts on the run's page. For testing, not a release (no attestation).
-  # The runner and tauri-cli version are companion-release.yml's.
+  # The runner is companion-release.yml's.
   build-linux:
     name: Companion builds on ubuntu-22.04
     runs-on: ubuntu-22.04
-    env:
-      TAURI_CLI_VERSION: 2.12.6
     defaults:
       run:
         working-directory: companion/src-tauri

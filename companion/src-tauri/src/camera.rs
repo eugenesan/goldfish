@@ -191,14 +191,15 @@ fn copy_grey(buf: &[u8], stride: usize, step: usize, w: usize, h: usize, out: &m
     }
 }
 
-/// Which of a camera's formats, each (MJPEG, width, height, frames a
-/// second), to ask for: as on Linux, MJPEG at 1280x720 if listed, else an
-/// uncompressed one nearest 640x480, else MJPEG nearest 1280x720; at the
+/// A camera's formats, each (MJPEG, width, height, frames a second), in
+/// the order to ask for them: as on Linux, MJPEG at 1280x720 if listed, else
+/// an uncompressed one nearest 640x480, else MJPEG nearest 1280x720; at the
 /// frame rate nearest 30.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
-fn pick_format(formats: &[(bool, u32, u32, u32)]) -> Option<usize> {
+fn format_order(formats: &[(bool, u32, u32, u32)]) -> Vec<usize> {
     let far = |a: u32, b: u32| (a as i64 - b as i64).abs();
-    (0..formats.len()).min_by_key(|&i| {
+    let mut order: Vec<usize> = (0..formats.len()).collect();
+    order.sort_by_key(|&i| {
         let (mjpeg, w, h, fps) = formats[i];
         let (tier, tw, th) = match (mjpeg, w == 1280 && h == 720) {
             (true, true) => (0, 1280, 720),
@@ -206,7 +207,8 @@ fn pick_format(formats: &[(bool, u32, u32, u32)]) -> Option<usize> {
             (true, false) => (2, 1280, 720),
         };
         (tier, far(w, tw).pow(2) + far(h, th).pow(2), far(fps, 30))
-    })
+    });
+    order
 }
 
 /// How an uncompressed frame from nokhwa (macOS, Windows) holds its grey
@@ -831,18 +833,27 @@ fn capture(
     }
 
     let index = device.parse().map(CameraIndex::Index).unwrap_or_else(|_| CameraIndex::String(device.into()));
-    // Opened with any format Dove reads, then set to the one `pick_format`
-    // chooses from the camera's list: nokhwa's own Closest only looks at one
-    // format at one exact size.
-    let opened = nokhwa::Camera::new(index, RequestedFormat::with_formats(RequestedFormatType::None, FORMATS)).and_then(|mut cam| {
+    // Opened with any format Dove reads, then set to the first in
+    // `format_order` that the camera takes: nokhwa's own Closest only looks
+    // at one format at one exact size.
+    //
+    // On macOS nokhwa lists both ends of a frame rate range (15 and 30 of
+    // "15 to 30") but can only set the high end. Its None takes the first
+    // format listed, so a camera whose list starts at a low end doesn't
+    // open; the camera's highest frame rate is always one it can set.
+    let open = |kind| nokhwa::Camera::new(index.clone(), RequestedFormat::with_formats(kind, FORMATS));
+    let opened = open(RequestedFormatType::None).or_else(|_| open(RequestedFormatType::AbsoluteHighestFrameRate)).and_then(|mut cam| {
         let listed: Vec<CameraFormat> =
             cam.compatible_camera_formats()?.into_iter().filter(|f| FORMATS.contains(&f.format())).collect();
         let sizes: Vec<_> = listed
             .iter()
             .map(|f| (f.format() == FrameFormat::MJPEG, f.width(), f.height(), f.frame_rate()))
             .collect();
-        if let Some(i) = pick_format(&sizes) {
-            cam.set_camera_requset(RequestedFormat::with_formats(RequestedFormatType::Exact(listed[i]), FORMATS))?;
+        // If it takes none, it stays as it opened, a format Dove reads too.
+        for i in format_order(&sizes) {
+            if cam.set_camera_requset(RequestedFormat::with_formats(RequestedFormatType::Exact(listed[i]), FORMATS)).is_ok() {
+                break;
+            }
         }
         cam.open_stream()?;
         Ok(cam)
@@ -1154,13 +1165,16 @@ pub(crate) mod tests {
     fn picks_mjpeg_720p_else_uncompressed_near_vga() {
         // a webcam on Windows: 1280x720 MJPEG wins, at 30 fps
         let cam = [(false, 640, 480, 30), (true, 1280, 720, 15), (true, 1920, 1080, 30), (true, 1280, 720, 30)];
-        assert_eq!(pick_format(&cam), Some(3));
+        assert_eq!(format_order(&cam), [3, 1, 0, 2]);
         // a Mac's camera, no MJPEG: the uncompressed size nearest 640x480
         let mac = [(false, 1920, 1080, 30), (false, 1280, 720, 30), (false, 640, 480, 30)];
-        assert_eq!(pick_format(&mac), Some(2));
+        assert_eq!(format_order(&mac), [2, 1, 0]);
         // MJPEG only, not at 1280x720: the nearest size
-        assert_eq!(pick_format(&[(true, 640, 480, 30), (true, 1024, 768, 30)]), Some(1));
-        assert_eq!(pick_format(&[]), None);
+        assert_eq!(format_order(&[(true, 640, 480, 30), (true, 1024, 768, 30)]), [1, 0]);
+        // a frame rate range's low end, which nokhwa lists but macOS won't
+        // set, comes after its high end
+        assert_eq!(format_order(&[(false, 640, 480, 15), (false, 640, 480, 30)]), [1, 0]);
+        assert!(format_order(&[]).is_empty());
     }
 
     #[test]

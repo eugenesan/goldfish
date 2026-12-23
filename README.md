@@ -37,7 +37,7 @@ the website has [a prompt to hand your own coding agent](https://goldfish.getalb
 | Folder | What's in it |
 |---|---|
 | [`firmware/`](firmware) | PlatformIO firmware (RP2350, LVGL, libwally-core), desktop and browser simulators, tests |
-| [`companion/`](companion) | Dove (draft name), the wallet app for Goldfish (tried on Linux; untested macOS and Windows builds): a watch-only single-sig or multisig wallet that has Goldfish sign over QR codes |
+| [`companion/`](companion) | Dove (draft name), the wallet app for Goldfish (tried on Linux, scanning tested on a Mac; an untested Windows build): a watch-only single-sig or multisig wallet that has Goldfish sign over QR codes |
 | [`case/`](case) | Printed case in gcad: glass on top, press-fit, no screws, STL and STEP exports |
 | [`hardware/`](hardware) | Parts list and board notes |
 | [`cards/`](cards) | Blank word and SeedQR cards for 12- or 24-word seeds, to print (open `index.html`, works offline) |

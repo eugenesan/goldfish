@@ -8,8 +8,8 @@ PSBT back from Goldfish's screen and broadcasts it. Draft brand name **Dove**
 
 Status: 0.3, in Tauri 2, tried on Linux: single-sig native segwit
 (`84h`) or `wsh(sortedmulti)` multisig, signet or mainnet. Releases also have
-macOS and Windows builds; CI builds them, but nobody has scanned a QR with
-them on a real Mac or PC yet. The macOS one is signed with Alby's Developer
+macOS and Windows builds: scanning a QR has been tested on a Mac, and nobody
+has tried the Windows one on a real PC yet. The macOS one is signed with Alby's Developer
 ID and notarized by Apple; the Windows one isn't signed yet, so SmartScreen
 warns before the first start. The first-use guide (`start/`) gives Dove's
 steps by default, with Sparrow's behind a toggle; its button and screen names
@@ -522,9 +522,14 @@ It passes for a file that workflow built from any `dove-v*` tag; the release's
 `SHA256SUMS` says which release a file belongs to.
 
 To try a change before a release: `.github/workflows/companion-build.yml` builds a
-`.deb` (amd64) on every `master` and pull request run that changes `companion/` and keeps it under
-Artifacts on the run's page (`dove-amd64-deb`). It carries no attestation, so
-it is for testing only.
+`.deb` (amd64) and a `.dmg` (Intel and Apple silicon) on every `master` and pull request run that changes `companion/` and keeps them under
+Artifacts on the run's page (`dove-amd64-deb`, `dove-macos-dmg`). They carry no attestation, so
+they are for testing only. The `.dmg` is signed by Alby and notarized like a
+release's on `master` and on a pull request from a branch of this repository.
+A pull request from a fork gets no signing secrets from GitHub: its `.dmg` is
+not signed by Alby or notarized, so macOS refuses to open the app until its
+quarantine mark is taken off: after dragging Dove to Applications,
+`xattr -dr com.apple.quarantine /Applications/Dove.app`.
 
 ## Not done yet
 

@@ -4,6 +4,8 @@ description: What brought Goldfish about: a year in which one piece of bad news 
 image: 03_colorways.png
 image_alt: Four Goldfish signers in black, orange, blue and white cases, each showing a step of signing a transaction
 ---
+<p><i>Updated December 23.</i></p>
+
 <p>Hardware wallets exist so that you don't have to trust your computer. The last year was a reminder that you still have to
 trust the wallet: the people who wrote its software, and everyone who touched it before you did.</p>
 
@@ -15,10 +17,6 @@ have been, and thieves worked out how to guess them
 at over 100 million dollars. The bug sat in open code for five years. One group of owners was safe: those who had rolled dice,
 at least fifty times, to make their own seed.</p>
 
-<p><b>August: AI joins in.</b> BitBox said it had found two severe flaws in its own firmware with the help of AI models, and fixed
-them before anyone used them (<a href="https://decrypt.co/375886/bitcoin-wallet-bitbox-ai-severe-flaws-firmware">Decrypt</a>).
-Good news for BitBox owners. But if AI finds in days what people missed for years, it finds it for attackers too.</p>
-
 <p><b>October: the box itself.</b> Hardware wallets sold by a reseller in Southeast Asia were reported to carry a hidden implant
 that sent the owner's recovery words to someone else
 (<a href="https://www.halborn.com/blog/post/explained-ledger-supply-chain-attack-october-2026">Halborn</a>,
@@ -26,7 +24,27 @@ that sent the owner's recovery words to someone else
 Weeks later Trezor <a href="https://trezor.io/blog/news/implant-reported-in-a-trezor-sold-by-cryptobilis">published a notice</a>
 about a report of the same kind in one of its devices from the same reseller, which it had not yet been able to examine.</p>
 
-<p>Along the way the advice changed too. The stolen coins were mostly in wallets with a single key, and people who think about
+<p><b>December: the signatures gave the key away.</b> Ledger said its devices had been making Taproot signatures with numbers
+that were not fully random. With enough signatures from one address, anyone could work out its key from the public blockchain
+(<a href="https://www.ledger.com/blog-os-randomness-signatures-technical-report">Ledger's report</a>). The fix came a day
+after the bug was reported, but addresses that had already signed stay exposed, and Ledger asked their owners to move their
+coins.</p>
+
+<p><b>All year: the customer lists.</b> Buying a hardware wallet puts your name on a list, and this year the lists kept getting
+out. Ledger's leaked twice: through its payment partner Global-e in January
+(<a href="https://www.theregister.com/security/2026/01/06/ledger-confirms-customer-data-lifted-after-global-e-snafu/2443622">The Register</a>)
+and through Yotpo, the company behind its store reviews, in December
+(<a href="https://decrypt.co/385337/ledger-customer-data-exposed-bitcoin-wallet-yotpo-breach">Decrypt</a>).
+Trezor's leaked through two shipping partners, 80,689 customers at
+<a href="https://trezor.io/blog/news/recent-customer-data-exposed-in-shipping-provider-incident">one in August</a> and 114,133 at
+<a href="https://trezor.io/blog/news/data-breach-at-trezor-shipping-partner-skladon">another in November</a>, with names, phone
+numbers and delivery addresses. A flaw in SafePal's order tracking exposed about 40,000 customers
+(<a href="https://www.safepal.com/en/blog/security-update">SafePal's update</a>), and a shipping provider gave up 8,708 email
+addresses of Bitkey buyers
+(<a href="https://bitcoinmagazine.com/news/blocks-bitkey-wallet-says-attacker">Bitcoin Magazine</a>). The makers said no keys
+or recovery words were exposed. What got out is who owns a hardware wallet, and often where they live.</p>
+
+<p>Along the way the advice changed too. The coins stolen this year were mostly in wallets with a single key, and people who think about
 this for a living began to say that one signer is no longer enough: use several, from different makers, so that one maker's
 mistake can't empty the wallet.</p>
 
@@ -66,8 +84,10 @@ someone who enjoys that, it is a good weekend. For most people it is where the i
 <ul>
   <li><b>Hardware that has nothing to do with Bitcoin.</b> A board sold for hobby projects, by many shops. Nobody along the way
       knows what it will be used for, so there is less reason to tamper with it.</li>
-  <li><b>Randomness you can check yourself.</b> You are the random number generator: dice, coins, or words you draw. The device
-      never makes up a secret for you.</li>
+  <li><b>No random number generator.</b> Bad randomness has broken wallets before: guessable seeds, signatures that gave the
+      key away. So the device has none. You are the random number generator: your seed comes from dice, coins, or words you
+      draw. Signing needs no randomness either: each signature is worked out from your key and the transaction you are
+      signing, so it can't leak your key that way.</li>
   <li><b>No radio, and no PC.</b> No Wi-Fi or Bluetooth on the board, and it runs from a charger or a power bank. This one turned
       out to be a must.</li>
   <li><b>Little technical skill needed.</b> Otherwise the answer is simply: build a SeedSigner.</li>
@@ -99,4 +119,4 @@ touch screen, a camera connector, no radio, about $20. We ordered it and began b
 <figure><img src="{{renders}}02_back.png" alt="The back of a Goldfish: a plain printed case with a round opening for the camera">
 <figcaption>What it became: one board in a printed case, the camera on the back.</figcaption></figure>
 
-<p>How the first version came together, and what changed along the way, is part 2.</p>
+<p>How the first version came together, and what changed along the way, is coming in part 2.</p>

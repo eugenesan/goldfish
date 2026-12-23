@@ -4,6 +4,7 @@ Drives the desktop simulator (SIM_CONTROL=1, see src/sim/main.cpp) with the
 only three things a person has: reading the screen, touching it, and holding
 a QR code up to the camera. Nothing here reaches into the firmware.
 """
+import os
 import queue
 import re
 import subprocess
@@ -16,7 +17,9 @@ import zxingcpp
 from PIL import Image
 
 FIRMWARE = Path(__file__).resolve().parent.parent
-BINARY = FIRMWARE / ".pio/build/sim/program"
+# goldfish-nexus: scripts/run-e2e.sh sets this to the target's out-of-tree sim.
+BINARY = Path(os.environ.get("GOLDFISH_NEXUS_SIM_BINARY",
+                             FIRMWARE / ".pio/build/sim/program"))
 
 Widget = namedtuple("Widget", "kind x1 y1 x2 y2 on raw text")
 

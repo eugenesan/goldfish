@@ -218,6 +218,9 @@ void platform_landscape(bool) { sim_landscape(); }
 // The board vanishes from the screen and comes back as a drive; here, just quit.
 void platform_reboot_to_bootloader() { fprintf(stderr, "[sim] reboot to bootloader\n"); exit(0); }
 
+// goldfish-nexus: power-off hook for the planned Forget/power-off flow.
+void platform_power_off() { fprintf(stderr, "[sim] power off\n"); exit(0); }
+
 // A still: the camera's view (the image fitted into CAM_W x CAM_H, as the
 // frame), and the same view CAM_ZOOM times as large, the sharper picture
 // platform_camera_band cuts from: the board's sizes, so the app's memory use
@@ -322,6 +325,9 @@ static void headless_display() {
 
 // Walk the flow: home, scan a 12-word written backup, wallet, options, xpub, wipe.
 static int run_shots(const char *dir) {
+    // goldfish-nexus: deterministic scripted screenshots (same fake clock as
+    // run_control) so the flow's frame count does not depend on host load.
+    fake_clock = true;
     headless_display();
 
     setenv("SIM_CAMERA", "sim/samples/does-not-exist.png", 1);

@@ -104,6 +104,10 @@ enum UiScreen {
 void ui_build();               // shows the home screen
 // Restarts into the RP2350's USB bootloader; never returns. One per target.
 void platform_reboot_to_bootloader();
+// goldfish-nexus (task 0 hook): power off after the seed/PSBT have been
+// wiped.  On the Nexus this becomes the supervisor exit -> wipe reboot; the
+// simulator exits so the power-off flow can be exercised headlessly.
+void platform_power_off();
 // Backlight in percent (100 = full). One per target.
 void platform_backlight(int percent);
 // The display was set to 320x240 (on) or back to 240x320: turn the panel and

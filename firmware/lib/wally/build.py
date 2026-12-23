@@ -7,7 +7,12 @@ from SCons.Script import DefaultEnvironment
 
 Import("env")  # noqa: F821  (this library's build environment)
 
-wally = os.path.join(env.subst("$PROJECT_LIBDEPS_DIR"), env.subst("$PIOENV"), "libwally-core")  # noqa: F821
+# goldfish-nexus: build-deps extracts the pinned libwally-core archive under
+# $GOLDFISH_NEXUS_DEPS and exports GOLDFISH_NEXUS_LIBWALLY_DIR; keep the
+# upstream .pio/libdeps path as fallback for an unmodified upstream checkout.
+wally = os.environ.get("GOLDFISH_NEXUS_LIBWALLY_DIR")
+if not wally:
+    wally = os.path.join(env.subst("$PROJECT_LIBDEPS_DIR"), env.subst("$PIOENV"), "libwally-core")  # noqa: F821
 here = os.path.join(env.subst("$PROJECT_DIR"), "lib", "wally")  # noqa: F821
 
 env.Append(  # noqa: F821

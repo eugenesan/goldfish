@@ -1,0 +1,115 @@
+"""Nexus UI revisions: SeedKeeper flows over the simulator virtual card
+(PIN 123456, preloaded 12-word seed) and unified-sighash review/signing."""
+from flows import connect_wallet, fingerprint_on_screen, load_by_words, review_and_sign
+from hostwallet import Seed, Wallet
+
+
+PIN = "123456"
+
+
+def pin(dev):
+    for d in PIN:
+        dev.tap(d)
+    dev.tap("OK")
+
+
+def wait_screen(dev, name, ms=3000):
+    dev.wait_for(lambda: dev.screen == name, ms=ms, what="the %s screen" % name)
+
+
+def test_seedkeeper_load_from_new_load_seed(dev):
+    dev.tap("New / Load seed")
+    assert dev.screen == "NEW_SEED"
+    assert "SeedKeeper new" in dev.texts() and "SeedKeeper load" in dev.texts()
+    dev.tap("SeedKeeper load")
+    assert dev.screen == "SK_PIN" and "SeedKeeper PIN" in dev.text()
+    pin(dev)
+    wait_screen(dev, "WALLET")
+    assert fingerprint_on_screen(dev) == Seed("abandon " * 11 + "about").fingerprint
+
+
+def test_seedkeeper_new_reviews_then_loads(dev):
+    dev.tap("New / Load seed")
+    dev.tap("SeedKeeper new")
+    pin(dev)
+    wait_screen(dev, "BACKUP_WARNING")
+    dev.tap("I understand")
+    assert dev.screen == "BACKUP_WORDS"
+    words = [t for t in dev.texts() if t.isdigit()]
+    for _ in range(7):
+        dev.scroll_down()
+        dev.wait(500)
+    dev.tap("Written down")
+    assert "Seed ready" in dev.text()
+    dev.tap("Use it")
+    assert dev.screen == "WALLET" and "SeedKeeper" not in dev.text()
+
+
+def test_seedkeeper_hub_identify_info_and_secrets(dev):
+    dev.cmd("tap 220 20")
+    dev.wait(150)
+    dev.tap("SeedKeeper")
+    assert dev.screen == "SK_HUB"
+    dev.tap("Identify card")
+    wait_screen(dev, "SK_TEXT")
+    assert "Card fingerprint:" in dev.text() and "NEW CARD" in dev.text()
+    dev.tap("Done")
+    assert dev.screen == "SK_HUB"
+    dev.tap("Card info")
+    assert dev.screen == "SK_PIN"
+    pin(dev)
+    wait_screen(dev, "SK_TEXT")
+    assert "Protocol" in dev.text() and "Secrets 1" in dev.text()
+    dev.tap("Done")
+    assert dev.screen == "SK_HUB"
+    dev.tap("Secrets")
+    pin(dev)
+    wait_screen(dev, "SK_SECRETS")
+    assert "Sim seed" in dev.text()
+    dev.tap("Sim seed")
+    assert dev.screen == "SK_SECRET" and "Masterseed" in dev.text() and "0001" in dev.text()
+    dev.tap("Delete secret")
+    assert "Delete secret?" in dev.text()
+    dev.tap("Delete")
+    wait_screen(dev, "SK_TEXT")
+    assert "was deleted" in dev.text()
+    dev.tap("Done")
+    assert dev.screen == "SK_HUB"
+
+
+def test_seedkeeper_save_backup(dev):
+    mnemonic = "crew marble private differ race truly blush basket crater affair prepare unique"
+    load_by_words(dev, mnemonic)
+    dev.tap("Wallet options")
+    dev.scroll_down()
+    dev.tap("Back up")
+    assert "SeedKeeper" in dev.texts()
+    dev.tap("SeedKeeper")
+    assert dev.screen == "BACKUP_WARNING" and "this card" in dev.text()
+    dev.tap("I understand")
+    assert dev.screen == "SK_LABEL" and Seed(mnemonic).fingerprint + "_" in dev.text()
+    dev.key("OK")                              # default seed fingerprint label
+    assert dev.screen == "SK_PIN"
+    pin(dev)
+    wait_screen(dev, "SK_TEXT")
+    assert "Saved on the card as secret 0002" in dev.text()
+    dev.tap("Done")
+    assert dev.screen == "WALLET_OPTIONS"
+
+
+def test_unified_sighash_review_and_sign(dev):
+    mnemonic = "crew marble private differ race truly blush basket crater affair prepare unique"
+    load_by_words(dev, mnemonic)
+    fingerprint, path, key = connect_wallet(dev)
+    assert (fingerprint, path) == (Seed(mnemonic).fingerprint, "84h/1h/0h")
+    wallet = Wallet.singlesig(key)
+    psbt = wallet.create_psbt([wallet.fund(0, 50_000)], [(wallet.address(4), 40_000)], fee=500, change_index=0)
+    psbt.inputs[0].sighash_type = 0x21
+    dev.tap("Scan QR")
+    dev.scan(psbt.to_base64())
+    assert dev.screen == "PSBT_OVERVIEW", dev.text()
+    assert "UNIFIED|ALL" in dev.text()
+    signed, (overview, pay, change, confirm) = review_and_sign(dev)
+    assert "UNIFIED|ALL" in overview
+    sig = next(iter(signed.inputs[0].partial_sigs.values()))
+    assert sig[-1] == 0x21

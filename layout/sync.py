@@ -20,31 +20,29 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 LAYOUT = ROOT / "layout"
 MARK = ROOT / "marketing" / "mascot" / "goldfish-mark.svg"   # the logo, inlined so a page makes no extra request
 
-NOTE = "Goldfish is open source. Don't trust, verify."
-
-# page -> where it is in the nav ("here"), and the footer's note
+# page -> where it is in the nav ("here")
 PAGES = {
-    "landing":   dict(root="", here=None, note=NOTE),
-    "404":       dict(root="/", here=None, note=NOTE),   # landing/404.html, served for any missing address: links from the root
-    "changelog": dict(here="changelog", note=NOTE),
-    "wallet":    dict(here="wallet", note=NOTE),
-    "parts":     dict(here=None, note=NOTE, help=True, anchors=True),   # the one page whose footer opens with "Need help?" (help.html), and whose headings get link buttons (anchors.html)
-    "flasher":   dict(here=None, note="The firmware is copied from this page to the board. Nothing is uploaded."),
-    "contribute": dict(here=None, note="Pictures stay in this page until you download them. Nothing is uploaded."),
-    "assemble":  dict(here=None, note=NOTE),
-    "cards":     dict(here=None, note="Save this page and print it offline."),
-    "start":     dict(here=None, note=NOTE),
-    "metal":     dict(here=None, note=NOTE),
-    "workshop":  dict(here=None, note=NOTE),
-    "hands-on":  dict(here=None, note=NOTE),
-    "compare":   dict(here=None, note=NOTE),
-    "compare/seedsigner": dict(root="../../", here=None, note=NOTE),
-    "compare/seedsigner-esp32": dict(root="../../", here=None, note=NOTE),
-    "compare/specter-diy": dict(root="../../", here=None, note=NOTE),
-    "compare/krux": dict(root="../../", here=None, note=NOTE),
-    "compare/kern": dict(root="../../", here=None, note=NOTE),
-    "compare/kiss": dict(root="../../", here=None, note=NOTE),
-    "compare/jade-diy": dict(root="../../", here=None, note=NOTE),
+    "landing":   dict(root="", here=None),
+    "404":       dict(root="/", here=None),   # landing/404.html, served for any missing address: links from the root
+    "changelog": dict(here="changelog"),
+    "wallet":    dict(here="wallet"),
+    "parts":     dict(here=None, help=True, anchors=True),   # the one page whose footer opens with "Need help?" (help.html), and whose headings get link buttons (anchors.html)
+    "flasher":   dict(here=None),
+    "contribute": dict(here=None),
+    "assemble":  dict(here=None),
+    "cards":     dict(here=None),
+    "start":     dict(here=None),
+    "metal":     dict(here=None),
+    "workshop":  dict(here=None),
+    "hands-on":  dict(here=None),
+    "compare":   dict(here=None),
+    "compare/seedsigner": dict(root="../../", here=None),
+    "compare/seedsigner-esp32": dict(root="../../", here=None),
+    "compare/specter-diy": dict(root="../../", here=None),
+    "compare/krux": dict(root="../../", here=None),
+    "compare/kern": dict(root="../../", here=None),
+    "compare/kiss": dict(root="../../", here=None),
+    "compare/jade-diy": dict(root="../../", here=None),
 }
 
 MARKERS = ["<!-- layout:header -->", "<!-- layout:footer -->", "/* layout:css */"]
@@ -83,7 +81,7 @@ def render(cfg):
     footer = (LAYOUT / "footer.html").read_text().strip()
     footer = footer.replace("{{help}}", (LAYOUT / "help.html").read_text() if cfg.get("help") else "")
     footer = footer.replace("{{mark}}", mark).replace("{{brand_href}}", root or "#")
-    footer = footer.replace("{{root}}", root).replace("{{note}}", cfg["note"])
+    footer = footer.replace("{{root}}", root)
     if cfg.get("anchors"):
         footer += "\n" + (LAYOUT / "anchors.html").read_text().strip()   # the headings' link buttons
     css = (LAYOUT / "layout.css").read_text().strip()

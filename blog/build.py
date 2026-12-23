@@ -53,7 +53,7 @@ def read(path):
 
 def fill(template, root, here=None, **values):
     text = (BLOG / template).read_text()
-    for marker, part in zip(sync.MARKERS, sync.render(dict(root=root, here=here, note=sync.NOTE))):
+    for marker, part in zip(sync.MARKERS, sync.render(dict(root=root, here=here))):
         if text.count(marker) != 1:
             sys.exit(f"blog/{template}: needs one {marker}")
         text = text.replace(marker, part)

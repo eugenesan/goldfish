@@ -121,6 +121,14 @@ def test_written_page_is_read(dev):
     dev.tap("Read")
     assert dev.screen == "PAGE_READING", dev.text()
     dev.wait_for(lambda: dev.screen == "PAGE_REVIEW", ms=20000, what="the words to be read")
+    dev.wait(200)   # past the fade-in
+    dev.back()      # the words read, and any fixed since, would be gone: asks
+    assert "Discard these words?" in dev.text() and dev.screen == "PAGE_REVIEW"
+    dev.tap("Cancel")
+    assert dev.screen == "PAGE_REVIEW"
+    dev.back()
+    dev.tap("Discard")
+    assert dev.screen == "ENTER_WORDS"
 
 
 def test_qr_held_still_does_not_read_words(dev):

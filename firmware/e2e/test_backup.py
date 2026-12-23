@@ -227,8 +227,65 @@ def test_hole_punch_back_leaves_to_the_menu(dev):
     for button in ["Next", "Next", "Next", "Next", "Start", "Back side", "Next washer"]:
         dev.tap(button)
     assert "Washer 2 of 12" in dev.texts()
+    dev.back()                                  # it would start at washer 1 again: asks
+    assert "Stop punching?" in dev.text() and dev.screen == "BACKUP_PUNCH"
+    dev.tap("Cancel")
+    assert "Washer 2 of 12" in dev.texts()
     dev.back()
+    dev.tap("Stop")
     assert dev.screen == "BACKUP_OPTIONS"
     dev.tap("Hole punch")
     dev.tap("I understand")
     assert "You need" in dev.texts()
+    for button in ["Next", "Next", "Next", "Next", "Start"]:
+        dev.tap(button)
+    assert "Washer 1 of 12" in dev.texts()
+    dev.back()                                  # nothing punched yet, nothing to ask
+    assert dev.screen == "BACKUP_OPTIONS"
+
+
+def test_seedqr_back_asks_past_the_first_part(dev):
+    """Back on a part leaves the copying for the whole QR, and Start copying
+    begins at part 1: past the first part it asks."""
+    load_by_words(dev, MNEMONIC)
+    dev.tap("Wallet options")
+    dev.scroll_down()
+    dev.tap("Back up")
+    dev.tap("SeedQR")
+    dev.tap("I understand")
+    dev.tap("Start copying")
+    assert "Part 1 of 16" in dev.text()
+    dev.back()                                  # nothing copied yet, nothing to ask
+    assert dev.screen == "BACKUP_QR"
+    dev.tap("Start copying")
+    dev.tap("Next")
+    dev.tap("Next")
+    assert "Part 3 of 16" in dev.text()
+    dev.back()                                  # the top bar's (the bottom arrow is one part back)
+    assert "Stop copying?" in dev.text() and dev.screen == "BACKUP_BLOCK"
+    dev.tap("Cancel")
+    assert "Part 3 of 16" in dev.text()
+    dev.back()
+    dev.tap("Stop")
+    assert dev.screen == "BACKUP_QR"
+    dev.tap("Start copying")
+    assert "Part 1 of 16" in dev.text()
+
+
+def test_discarding_a_new_seed_asks(dev):
+    """Discard on a new seed's warning wipes the seed, rolls and all: it asks."""
+    dev.tap("Create new seed")
+    dev.tap("Dice rolls")
+    for roll in "63124551326645213355162443316625514432216653411526":
+        dev.tap_icon("DICE_" + roll)
+    assert dev.screen == "BACKUP_WARNING"
+    dev.tap("Discard")
+    assert "Discard this seed?" in dev.text() and dev.screen == "BACKUP_WARNING"
+    dev.tap("Cancel")
+    dev.tap("I understand")
+    assert dev.screen == "BACKUP_WORDS"
+    dev.back()
+    dev.tap("Discard")
+    yes = [w for w in dev.widgets() if w.kind == "label" and w.text == "Discard"][-1]   # the question's own, on top
+    dev.cmd("tap %d %d" % ((yes.x1 + yes.x2) // 2, (yes.y1 + yes.y2) // 2))
+    assert dev.screen == "NEW_SEED"

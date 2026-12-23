@@ -1,5 +1,6 @@
 """New seed: rolls or flips that look invented get a warning once all are in,
 never while typing. Either way the seed comes from exactly what was typed."""
+import pytest
 from embit import bip39
 
 COUNTED = "12345612345612345612345612345612345612345612345612"   # SeedSigner's vector
@@ -61,3 +62,22 @@ def test_patterned_coins_warned(dev):
     dev.tap("Start over")
     assert dev.screen == "ENTROPY_COINS"
     assert "0 of 128" in dev.text()
+
+
+@pytest.mark.parametrize("method, enter, count", [("Dice rolls", roll, "3 of 50"), ("Coin flips", flip, "3 of 128")])
+def test_back_asks_before_dropping_entries(dev, method, enter, count):
+    dev.tap("Create new seed")
+    dev.tap(method)
+    dev.back()
+    assert dev.screen == "NEW_SEED"       # nothing entered, nothing to ask
+    dev.tap(method)
+    enter(dev, "111")
+    dev.back()
+    assert "Discard these" in dev.text()
+    dev.tap("Cancel")
+    assert count in dev.text()
+    dev.back()
+    dev.tap("Discard")
+    assert dev.screen == "NEW_SEED"
+    dev.tap(method)
+    assert "0 of" in dev.text()

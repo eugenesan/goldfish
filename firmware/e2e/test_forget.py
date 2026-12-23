@@ -108,6 +108,7 @@ def test_written_words_go_when_the_list_is_left(dev):
     the app wipes), then Home."""
     read_demo_page(dev)
     dev.back()
+    dev.tap("Discard")
     dev.wait(300)
     assert dev.screen == "ENTER_WORDS", dev.text()
     assert words_in(lvgl_pool(dev)) == []

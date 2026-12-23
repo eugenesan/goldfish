@@ -235,7 +235,9 @@ must match `ui/`.
   are kept.
   `p2p://host:8333` is your own node as a peer. Before each sync (and on
   saving it in Settings, which then says what it found) Dove asks the node
-  what it offers, from its version message. It always gives the headers.
+  what it offers, from its version message; a node that can't be reached
+  is an error, and no other peer is asked in its place. It always gives
+  the headers, pruned or not.
   With filters (`blockfilterindex=1` and `peerblockfilters=1`) it gives
   those too, as they come (it's yours); with every block, the blocks, so
   the sync runs on it alone. Otherwise other peers send what it lacks: the
@@ -258,9 +260,14 @@ must match `ui/`.
   peers 15 seconds to connect rather than kyoto's 2, which a new Tor
   circuit often needs), and each connection gets its own circuit and
   exit, so no one exit relays more than one of the sync's peers (exits
-  run by one operator can still sit on different circuits). Peers are
-  spoken to in plaintext (v1), not BIP324's encrypted v2 transport (kyoto
-  uses v2 with peers that offer it, but only without a proxy), so an exit,
+  run by one operator can still sit on different circuits). Your own
+  node is asked for BIP324's encrypted v2 transport first, then spoken to
+  in plaintext (v1) if it doesn't have it, which Dove remembers until it's
+  closed. That's opportunistic: someone on the path to your node can make
+  v2 fail and hide that the node offers it, and Dove then uses v1 without
+  saying so. Other peers are spoken to in v1 (kyoto, for headers and
+  broadcasts, uses v2 with peers that offer it, but only without a
+  proxy), so an exit,
   or directly anyone on the path, sees which blocks are fetched and a
   broadcast transaction; filters are all fetched, so they tell nothing.
   Proxy `tor` works for Electrum servers as well. A wallet's first sync
@@ -271,13 +278,16 @@ must match `ui/`.
   an incoming payment shows once it is in a block. Fee suggestions are
   what the last three blocks paid on average, at least 0.1 sat/vB. Each sync, broadcast and fee
   lookup runs only for as long as it needs.
-- Your own Bitcoin Core over its RPC (`src/node.rs`), pruned or not, with
-  no Electrum, Esplora or Core wallet in between (nothing is imported, the
-  node never rescans): `bitcoind://127.0.0.1:8332`, logging in with the
-  node's cookie file (the default data folder for the key's network, or
-  `?cookie=/path/.cookie`) or `bitcoind://user:password@host:port`. The
-  node needs `server=1`. The node itself is always reached directly, at any
-  address, never over Tor (so not at an .onion); Use Tor covers the other
+- Your own Bitcoin Core or RBitcoin over its RPC (`src/node.rs`), pruned or
+  not, with no Electrum, Esplora or node wallet in between (nothing is
+  imported, the node never rescans). For Core, use
+  `bitcoind://127.0.0.1:8332` with its default cookie, add
+  `?cookie=/path/.cookie`, or use `bitcoind://user:password@host:port`.
+  For RBitcoin, use `bitcoind://host:port?token=HEX` with contents of its
+  `rpc.token` file (Bearer authentication). Core needs `server=1`;
+  RBitcoin needs its TCP RPC listener enabled. RPC uses plain HTTP, so
+  use a trusted network or secure tunnel for a remote node. The node
+  itself is always reached directly, never over Tor; Use Tor covers the other
   peers it needs. Where `p2p://` treats your node as a peer (no
   login; its filters only with `peerblockfilters=1`, else other peers'),
   `bitcoind://` uses its filter index with `blockfilterindex=1` alone,

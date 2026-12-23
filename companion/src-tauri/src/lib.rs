@@ -704,7 +704,7 @@ impl ServerConfig {
             return Ok(Backend::Electrum(BdkElectrumClient::new(client)));
         }
         if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return Err("server: use https://… for Esplora, ssl://host:port or tcp://host:port for Electrum, bitcoind://host:port for your own Bitcoin Core, or p2p:// for the peer-to-peer network".into());
+            return Err("server: use https://… for Esplora, ssl://host:port or tcp://host:port for Electrum, bitcoind://host:port for Bitcoin Core or RBitcoin, or p2p:// for the peer-to-peer network".into());
         }
         let mut builder = esplora_client::Builder::new(url).timeout(TIMEOUT_S);
         if !proxy.is_empty() {

@@ -30,13 +30,15 @@
 //! been tested against which blocks, so a restart picks up where it stopped
 //! and an old wallet is never scanned twice.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use bip324::io::{Payload as V2Payload, Protocol as V2Protocol};
+use bip324::Role as V2Role;
 use bdk_wallet::bitcoin::bip158::{BlockFilter, FilterHash};
 use bdk_wallet::bitcoin::consensus::encode::{deserialize, deserialize_hex, deserialize_partial, serialize, serialize_hex};
 use bdk_wallet::bitcoin::hashes::Hash;
@@ -250,7 +252,7 @@ pub struct Node {
 pub struct OwnPeer {
     addr: String,
     services: ServiceFlags,
-    conn: Mutex<Option<TcpStream>>,
+    conn: Mutex<Option<PeerConn>>,
 }
 
 /// Where a scan's filters come from.
@@ -266,12 +268,12 @@ enum Filters {
 
 struct Rpc {
     url: String,
-    auth: String,
+    auth_header: String,
 }
 
-/// `bitcoind://[user:password@]host[:port][?cookie=/path/to/.cookie]`. With
-/// no user, the cookie file: given, or in the default data folder for
-/// `network`.
+/// `bitcoind://[user:password@]host[:port][?cookie=/path|token=HEX]`.
+/// Bitcoin Core uses Basic authentication; RBitcoin accepts a Bearer token.
+/// Without credentials, reads Bitcoin Core's default cookie for `network`.
 pub fn parse_url(url: &str, network: Network) -> Res<(String, String)> {
     let rest = url.strip_prefix("bitcoind://").ok_or("a node's address starts with bitcoind://")?;
     let (rest, query) = rest.split_once('?').map(|(r, q)| (r, Some(q))).unwrap_or((rest, None));
@@ -283,12 +285,24 @@ pub fn parse_url(url: &str, network: Network) -> Res<(String, String)> {
     let has_port = hostport.rsplit_once(':').is_some_and(|(_, p)| p.chars().all(|c| c.is_ascii_digit())) && !hostport.ends_with(']');
     let hostport = if has_port { hostport.to_string() } else { format!("{hostport}:{}", default_port(network)) };
     let cookie = query.and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("cookie=")));
-    let userpass = match (creds, cookie) {
-        (Some(c), _) => c.to_string(),
-        (None, Some(path)) => read_cookie(std::path::Path::new(path))?,
-        (None, None) => read_cookie(&default_cookie(network)?)?,
+    let token = query.and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")));
+    if token.is_some() && (creds.is_some() || cookie.is_some()) {
+        return Err("use either an RPC token or a user/password or cookie, not both".into());
+    }
+    let auth_header = if let Some(token) = token {
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("the RPC token must be a nonempty hex string".into());
+        }
+        format!("Bearer {token}")
+    } else {
+        let userpass = match (creds, cookie) {
+            (Some(c), _) => c.to_string(),
+            (None, Some(path)) => read_cookie(std::path::Path::new(path))?,
+            (None, None) => read_cookie(&default_cookie(network)?)?,
+        };
+        format!("Basic {}", B64.encode(userpass))
     };
-    Ok((format!("http://{hostport}/"), userpass))
+    Ok((format!("http://{hostport}/"), auth_header))
 }
 
 /// The chain's usual peer-to-peer port.
@@ -355,14 +369,14 @@ struct RpcError {
 impl Rpc {
     fn post(&self, body: &Value) -> Res<Value> {
         let resp = minreq::post(&self.url)
-            .with_header("Authorization", format!("Basic {}", B64.encode(&self.auth)))
+            .with_header("Authorization", &self.auth_header)
             .with_header("Content-Type", "application/json")
             .with_timeout(RPC_TIMEOUT_S)
             .with_body(body.to_string())
             .send()
-            .map_err(|e| format!("Can't reach your node at {} ({e}). Is bitcoind running with server=1?", self.url))?;
+            .map_err(|e| format!("Can't reach your node at {} ({e}). Is its RPC listener running?", self.url))?;
         match resp.status_code {
-            401 | 403 => return Err("Your node refused the login: check the cookie file, or the user and password".into()),
+            401 | 403 => return Err("Your node refused the login: check the RPC token, cookie file, or user and password".into()),
             _ => {}
         }
         serde_json::from_slice(resp.as_bytes()).map_err(|e| format!("the node's answer isn't JSON-RPC (HTTP {}): {e}", resp.status_code))
@@ -489,18 +503,18 @@ impl Node {
         }
     }
 
-    /// Your Bitcoin Core over its RPC (`bitcoind://`). `proxy` is how other
+    /// Your Bitcoin Core or RBitcoin over RPC (`bitcoind://`). `proxy` is how other
     /// peers are reached (see [`peers_of`]); the node itself always directly.
     pub fn connect(url: &str, proxy: &str, network: Network) -> Res<Node> {
-        let (url, auth) = parse_url(url, network)?;
-        Ok(Node { rpc: Some(Rpc { url, auth }), ..Node::blank(peers_of(proxy)?, proxy) })
+        let (url, auth_header) = parse_url(url, network)?;
+        Ok(Node { rpc: Some(Rpc { url, auth_header }), ..Node::blank(peers_of(proxy)?, proxy) })
     }
 
     /// A node whose filters and pruned blocks come from `peers`, directly, at
     /// once (one of them enough for filters). Not private: for tests.
     pub fn with_direct_peers(url: &str, network: Network, peers: Vec<String>) -> Res<Node> {
-        let (url, auth) = parse_url(url, network)?;
-        Ok(Node { rpc: Some(Rpc { url, auth }), decoys: 1, filter_peers: 1, ..Node::blank(Peers::Direct(peers), "") })
+        let (url, auth_header) = parse_url(url, network)?;
+        Ok(Node { rpc: Some(Rpc { url, auth_header }), decoys: 1, filter_peers: 1, ..Node::blank(Peers::Direct(peers), "") })
     }
 
     /// A sync from peers alone, no RPC ([`crate::p2p`]): the block hashes
@@ -684,7 +698,11 @@ impl Node {
             return Ok(None);
         }
         let magic = self.magic()?;
-        let block = self.with_own(|s| request_block(s, magic, *hash))?;
+        let block = match self.with_own(|s| request_block(s, magic, *hash)) {
+            Ok(block) => block,
+            Err(e) if e == NO_BLOCK => return Ok(None),
+            Err(e) => return Err(e),
+        };
         check_block(&block, *hash)?;
         Ok(Some(block))
     }
@@ -692,7 +710,7 @@ impl Node {
     /// `f` on the connection to your own node (opened, or opened again once
     /// if it broke): directly when it's at a local address or there's no
     /// proxy, else through it.
-    fn with_own<T>(&self, mut f: impl FnMut(&mut TcpStream) -> Res<T>) -> Res<T> {
+    fn with_own<T>(&self, mut f: impl FnMut(&mut PeerConn) -> Res<T>) -> Res<T> {
         let own = self.own.as_ref().ok_or("no node of your own")?;
         let mut conn = own.conn.lock().unwrap();
         for attempt in 0..2 {
@@ -703,10 +721,11 @@ impl Node {
                     Peers::Tor if !crate::local_host(host) => Peers::Tor,
                     _ => Peers::Clear,
                 };
-                *conn = Some(connect(&peers, &own.addr, self.magic()?, ServiceFlags::NONE).map_err(|e| format!("Can't reach your node at {}: {e}", own.addr))?);
+                *conn = Some(connect(&peers, &own.addr, self.magic()?, ServiceFlags::NONE, true).map_err(|e| format!("Can't reach your node at {}: {e}", own.addr))?);
             }
             match f(conn.as_mut().unwrap()) {
                 Ok(v) => return Ok(v),
+                Err(e) if e == NO_BLOCK => return Err(e),
                 Err(e) if attempt == 0 => {
                     eprintln!("companion: your node: {e}; connecting again");
                     *conn = None;
@@ -1686,7 +1705,7 @@ fn endpoint(addr: &str) -> String {
 /// A filter connection the scout handed over, unless there's one to the same
 /// peer already: in comparing filter hashes, the same peer twice would count
 /// as two that agree. Then it's closed, and the scout looks for another.
-fn add_filter_peer(conns: &mut Vec<(String, TcpStream)>, wanted: &std::sync::atomic::AtomicUsize, (peer, conn): (String, TcpStream)) {
+fn add_filter_peer(conns: &mut Vec<(String, PeerConn)>, wanted: &std::sync::atomic::AtomicUsize, (peer, conn): (String, PeerConn)) {
     let key = endpoint(&peer);
     if conns.iter().any(|(p, _)| endpoint(p) == key) {
         drop(conn);
@@ -1718,6 +1737,83 @@ fn reachable(addr: &str) -> bool {
 }
 
 const HUNG_UP: &str = "the peer hung up";
+/// A peer's `notfound` for a block (a pruned one's, for an old block).
+const NO_BLOCK: &str = "the peer doesn't have that block";
+
+type Encrypted = V2Protocol<std::io::BufReader<TcpStream>, TcpStream>;
+
+enum Transport {
+    V1,
+    V2(Encrypted),
+}
+
+struct PeerConn {
+    socket: TcpStream,
+    transport: Transport,
+    services: ServiceFlags,
+}
+
+impl PeerConn {
+    fn v1(socket: TcpStream) -> Self {
+        Self { socket, transport: Transport::V1, services: ServiceFlags::NONE }
+    }
+
+    fn v2(socket: TcpStream, magic: Magic) -> Res<Self> {
+        let network = Network::from_magic(magic).ok_or("unknown network for v2 transport")?;
+        let reader = std::io::BufReader::new(socket.try_clone().map_err(io)?);
+        let writer = socket.try_clone().map_err(io)?;
+        let protocol = V2Protocol::new(network, V2Role::Initiator, None, None, reader, writer).map_err(err)?;
+        Ok(Self { socket, transport: Transport::V2(protocol), services: ServiceFlags::NONE })
+    }
+
+    fn socket(&self) -> &TcpStream { &self.socket }
+}
+
+trait Wire {
+    fn send_message(&mut self, magic: Magic, msg: NetworkMessage) -> Res<()>;
+    fn receive_message(&mut self) -> Res<Msg>;
+}
+
+impl Wire for PeerConn {
+    fn send_message(&mut self, magic: Magic, msg: NetworkMessage) -> Res<()> {
+        match &mut self.transport {
+            Transport::V1 => self.socket.send_message(magic, msg),
+            Transport::V2(protocol) => protocol.write(&V2Payload::genuine(bip324::serde::serialize(msg))).map_err(err),
+        }
+    }
+
+    fn receive_message(&mut self) -> Res<Msg> {
+        match &mut self.transport {
+            Transport::V1 => self.socket.receive_message(),
+            Transport::V2(protocol) => loop {
+                let payload = protocol.read().map_err(err)?;
+                if payload.packet_type() == bip324::PacketType::Decoy { continue; }
+                let msg = decode_v2(payload.contents())?;
+                break Ok(match msg {
+                    NetworkMessage::Version(v) => Msg::Version(v),
+                    NetworkMessage::Verack => Msg::Verack,
+                    NetworkMessage::Ping(n) => Msg::Ping(n),
+                    NetworkMessage::Block(b) => Msg::Block(Box::new(b)),
+                    NetworkMessage::NotFound(_) => Msg::NotFound,
+                    NetworkMessage::CFHeaders(h) => Msg::CFHeaders(h),
+                    NetworkMessage::CFilter(f) => Msg::CFilter(f),
+                    _ => Msg::Other,
+                });
+            },
+        }
+    }
+}
+
+/// A v2 message. bip324 0.10's decoder indexes the buffer before checking
+/// its length, so an empty message, or a long-form one (a 0 byte, then the
+/// 12-byte command) cut short, would panic instead of failing.
+fn decode_v2(contents: &[u8]) -> Res<NetworkMessage> {
+    match contents.first() {
+        None => Err("empty v2 message".into()),
+        Some(0) if contents.len() < 13 => Err("short v2 message".into()),
+        Some(_) => bip324::serde::deserialize(contents).map_err(err),
+    }
+}
 
 /// A peer's silence or hang-up, in words.
 fn io(e: std::io::Error) -> String {
@@ -1729,12 +1825,40 @@ fn io(e: std::io::Error) -> String {
     }
 }
 
+/// Nodes of yours ([`endpoint`]) that speak only the old v1 transport: v2
+/// failed and their version message doesn't offer it. Kept while Dove runs,
+/// so each later connection skips the wait for a v2 handshake to fail (up
+/// to [`CONNECT_TIMEOUT_S`] over Tor, and a circuit).
+static V1_ONLY: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
 /// A connection to `peer`, through its own Tor circuit, or directly,
-/// handshaken; the peer must offer `need`.
-fn connect(peers: &Peers, peer: &str, magic: Magic, need: ServiceFlags) -> Res<TcpStream> {
-    let mut s = dial(peers, peer)?;
-    handshake(&mut s, magic, need)?;
-    s.set_read_timeout(Some(Duration::from_secs(PEER_TIMEOUT_S))).map_err(io)?;
+/// handshaken; the peer must offer `need`. `v2_first` (your own node) tries
+/// BIP324's encrypted transport before v1, unless the node is known not to
+/// have it ([`V1_ONLY`]). One that offers v2 is never taken for such a node:
+/// v2 failed by chance then, or the node was updated since, so the next
+/// connection tries v2 again rather than staying in plaintext.
+fn connect(peers: &Peers, peer: &str, magic: Magic, need: ServiceFlags, v2_first: bool) -> Res<PeerConn> {
+    let ready = |mut s: PeerConn| -> Res<PeerConn> {
+        s.services = handshake(&mut s, magic, need)?;
+        s.socket().set_read_timeout(Some(Duration::from_secs(PEER_TIMEOUT_S))).map_err(io)?;
+        Ok(s)
+    };
+    if v2_first && !V1_ONLY.lock().unwrap().contains(&endpoint(peer)) {
+        let s = dial(peers, peer)?;
+        match PeerConn::v2(s, magic).and_then(ready) {
+            Ok(s) => return Ok(s),
+            Err(e) => eprintln!("companion: v2 connection to {peer}: {e}; trying v1"),
+        }
+    }
+    let s = ready(PeerConn::v1(dial(peers, peer)?))?;
+    if v2_first {
+        let mut v1_only = V1_ONLY.lock().unwrap();
+        if s.services.has(ServiceFlags::P2P_V2) {
+            v1_only.remove(&endpoint(peer));
+        } else {
+            v1_only.insert(endpoint(peer));
+        }
+    }
     Ok(s)
 }
 
@@ -1748,8 +1872,8 @@ pub fn peer_services(peer: &str, socks: Option<&str>, network: Network) -> Res<S
         Some(p) if !crate::local_host(host) => Peers::Proxy(p.to_string()),
         _ => Peers::Clear,
     };
-    let mut s = dial(&peers, peer)?;
-    handshake(&mut s, Magic::from(network), ServiceFlags::NONE)
+    let s = connect(&peers, peer, Magic::from(network), ServiceFlags::NONE, true)?;
+    Ok(s.services)
 }
 
 /// A TCP connection to `peer`, through its own Tor circuit, or directly.
@@ -1782,7 +1906,7 @@ impl Node {
     /// addresses in an address book are stale; at most [`MAX_TRIES`]. The
     /// ones that answer late are closed unasked. Gives up once `cancel` is
     /// set, if given.
-    fn connect_one(&self, pool: &Mutex<Pool>, magic: Magic, need: ServiceFlags, cancel: Option<&std::sync::atomic::AtomicBool>) -> Res<(String, TcpStream)> {
+    fn connect_one(&self, pool: &Mutex<Pool>, magic: Magic, need: ServiceFlags, cancel: Option<&std::sync::atomic::AtomicBool>) -> Res<(String, PeerConn)> {
         let (tx, rx) = std::sync::mpsc::channel();
         let (mut in_flight, mut tries, mut last) = (0, 0, String::new());
         let mut asked: HashSet<String> = HashSet::new();
@@ -1798,7 +1922,7 @@ impl Node {
                 asked.insert(peer.clone());
                 let (tx, peers) = (tx.clone(), self.peers.clone());
                 std::thread::spawn(move || {
-                    let r = connect(&peers, &peer, magic, need);
+                    let r = connect(&peers, &peer, magic, need, false);
                     let _ = tx.send((peer, r));
                 });
                 in_flight += 1;
@@ -2013,7 +2137,7 @@ impl Node {
                 let (tx, conns, won) = (tx.clone(), &conns, &won);
                 sc.spawn(move || {
                     let r = self.connect_one(pool, magic, ServiceFlags::NETWORK, Some(won)).and_then(|(peer, mut stream)| {
-                        if let Ok(c) = stream.try_clone() {
+                        if let Ok(c) = stream.socket().try_clone() {
                             conns.lock().unwrap().push(c);
                         }
                         if won.load(SeqCst) {
@@ -2106,7 +2230,7 @@ type Report<'a> = &'a mut dyn FnMut(Progress);
 /// wallet; one that answers wrong or not at all is dropped for another.
 #[derive(Default)]
 struct FilterPeers {
-    conns: Vec<(String, TcpStream)>,
+    conns: Vec<(String, PeerConn)>,
     scout: Option<Scout>,
     /// how fast each peer has sent filters this sync
     speeds: HashMap<String, Speed>,
@@ -2133,7 +2257,7 @@ impl Speed {
 /// so a slow address book doesn't hold it up, and dropped peers are
 /// replaced while the others download.
 struct Scout {
-    got: std::sync::mpsc::Receiver<(String, TcpStream)>,
+    got: std::sync::mpsc::Receiver<(String, PeerConn)>,
     state: std::sync::Arc<ScoutState>,
 }
 
@@ -2152,7 +2276,7 @@ impl Drop for Scout {
     }
 }
 
-fn scout(peers: Peers, magic: Magic, mut pool: Pool, give: std::sync::mpsc::Sender<(String, TcpStream)>, st: std::sync::Arc<ScoutState>) {
+fn scout(peers: Peers, magic: Magic, mut pool: Pool, give: std::sync::mpsc::Sender<(String, PeerConn)>, st: std::sync::Arc<ScoutState>) {
     use std::sync::atomic::Ordering::SeqCst;
     let (tx, rx) = std::sync::mpsc::channel();
     let mut in_flight = 0;
@@ -2187,7 +2311,7 @@ fn scout(peers: Peers, magic: Magic, mut pool: Pool, give: std::sync::mpsc::Send
             };
             let (tx, peers) = (tx.clone(), peers.clone());
             std::thread::spawn(move || {
-                let r = connect(&peers, &peer, magic, ServiceFlags::COMPACT_FILTERS);
+                let r = connect(&peers, &peer, magic, ServiceFlags::COMPACT_FILTERS, false);
                 let _ = tx.send((peer, r));
             });
             in_flight += 1;
@@ -2431,7 +2555,7 @@ impl Node {
             self.fill_filter_peers(fp, report)?;
             // from all of them at once: a round trip each, not one after another
             let n = self.filter_peers;
-            let socks: Vec<TcpStream> = fp.conns[..n].iter().filter_map(|(_, s)| s.try_clone().ok()).collect();
+            let socks: Vec<TcpStream> = fp.conns[..n].iter().filter_map(|(_, s)| s.socket().try_clone().ok()).collect();
             let conns = &mut fp.conns[..n];
             let answers: Vec<Res<Vec<FilterHash>>> = close_on_stop(&|| self.halt().is_err(), &socks, || {
                 std::thread::scope(|sc| {
@@ -2606,7 +2730,7 @@ fn close_on_stop<T>(stopped: &(dyn Fn() -> bool + Sync), socks: &[TcpStream], wo
 /// connections still reading are closed.
 #[allow(clippy::too_many_arguments)]
 fn download(
-    conns: &mut [(String, TcpStream)],
+    conns: &mut [(String, PeerConn)],
     magic: Magic,
     from: u32,
     hashes: &[BlockHash],
@@ -2648,7 +2772,7 @@ fn download(
     let names: Vec<String> = conns.iter().map(|(p, _)| p.clone()).collect();
     let jobs = Mutex::new(Jobs { queue, busy: HashMap::new(), got, speeds, count: 0, bad: vec![], reading: vec![None; n], asking: 0, asks: vec![false; n], emptied: None });
     // a second handle on each, to close the slow ones from here
-    let handles: Vec<Option<TcpStream>> = conns.iter().map(|(_, s)| s.try_clone().ok()).collect();
+    let handles: Vec<Option<TcpStream>> = conns.iter().map(|(_, s)| s.socket().try_clone().ok()).collect();
     let running = std::sync::atomic::AtomicUsize::new(n);
     /// `f` given up by a connection: back in the queue, unless another copy is on it
     fn back(j: &mut Jobs, f: usize) {
@@ -2663,7 +2787,7 @@ fn download(
     // Range `r` on connection `c`, asked for already if `sent`: the range
     // asked for next (see below) when it's in, None when the connection is
     // done with (failed, or too slow).
-    let fetch = |c: usize, name: &String, stream: &mut TcpStream, r: usize, sent: bool| -> Option<Option<usize>> {
+    let fetch = |c: usize, name: &String, stream: &mut PeerConn, r: usize, sent: bool| -> Option<Option<usize>> {
         let began = std::time::Instant::now();
         // The next one asked for too, before this one is read, so it comes
         // right after it with no round trip between. Only while more are
@@ -2889,7 +3013,7 @@ fn too_slow(peer: &str, peers: &[String], speeds: &HashMap<String, Speed>) -> bo
 
 /// A peer's hash of each filter of `hashes` (from height `from` on), asked
 /// for 2000 at a time, the most a peer answers.
-fn filter_hashes(stream: &mut TcpStream, magic: Magic, from: u32, hashes: &[BlockHash]) -> Res<Vec<FilterHash>> {
+fn filter_hashes(stream: &mut PeerConn, magic: Magic, from: u32, hashes: &[BlockHash]) -> Res<Vec<FilterHash>> {
     let mut all = Vec::with_capacity(hashes.len());
     for (n, chunk) in hashes.chunks(2000).enumerate() {
         let stop_hash = *chunk.last().ok_or("no blocks")?;
@@ -2914,20 +3038,20 @@ fn filter_hashes(stream: &mut TcpStream, magic: Magic, from: u32, hashes: &[Bloc
 
 /// The filters of `hashes` (from height `from` on, at most 1000), each
 /// checked against the hashes claimed for it, if any are given.
-fn filters_from(stream: &mut TcpStream, magic: Magic, from: u32, hashes: &[BlockHash], claims: Option<&[Vec<FilterHash>]>) -> Res<Vec<BlockFilter>> {
+fn filters_from(stream: &mut PeerConn, magic: Magic, from: u32, hashes: &[BlockHash], claims: Option<&[Vec<FilterHash>]>) -> Res<Vec<BlockFilter>> {
     ask_filters(stream, magic, from, hashes)?;
     read_filters(stream, magic, hashes, claims)
 }
 
 /// Ask for the filters of `hashes` (from height `from` on, at most 1000).
-fn ask_filters(stream: &mut TcpStream, magic: Magic, from: u32, hashes: &[BlockHash]) -> Res<()> {
+fn ask_filters(stream: &mut PeerConn, magic: Magic, from: u32, hashes: &[BlockHash]) -> Res<()> {
     let stop_hash = *hashes.last().ok_or("no blocks")?;
     send(stream, magic, NetworkMessage::GetCFilters(GetCFilters { filter_type: 0, start_height: from, stop_hash }))
 }
 
 /// The filters of `hashes` asked for with [`ask_filters`], in order, each
 /// checked against the hashes claimed for it, if any are given.
-fn read_filters(stream: &mut TcpStream, magic: Magic, hashes: &[BlockHash], claims: Option<&[Vec<FilterHash>]>) -> Res<Vec<BlockFilter>> {
+fn read_filters(stream: &mut PeerConn, magic: Magic, hashes: &[BlockHash], claims: Option<&[Vec<FilterHash>]>) -> Res<Vec<BlockFilter>> {
     let mut out = Vec::with_capacity(hashes.len());
     while out.len() < hashes.len() {
         match receive(stream)? {
@@ -3034,8 +3158,8 @@ fn socks5_connect(proxy: &str, target: &str, timeout: Option<Duration>) -> Res<T
     Ok(s)
 }
 
-fn send(stream: &mut TcpStream, magic: Magic, msg: NetworkMessage) -> Res<()> {
-    stream.write_all(&serialize(&RawNetworkMessage::new(magic, msg))).map_err(io)
+fn send(stream: &mut impl Wire, magic: Magic, msg: NetworkMessage) -> Res<()> {
+    stream.send_message(magic, msg)
 }
 
 /// The messages a block fetch listens for; everything else is skipped.
@@ -3052,36 +3176,46 @@ enum Msg {
 
 /// One message: the 24-byte header, then its payload (at most 32 MB).
 /// Decoded by its command, leniently where newer peers add fields.
-fn receive(stream: &mut TcpStream) -> Res<Msg> {
-    let mut head = [0u8; 24];
-    stream.read_exact(&mut head).map_err(io)?;
-    let len = u32::from_le_bytes(head[16..20].try_into().unwrap()) as usize;
-    if len > 32 * 1024 * 1024 {
-        return Err("a peer sent an oversized message".into());
+fn receive(stream: &mut impl Wire) -> Res<Msg> {
+    stream.receive_message()
+}
+
+impl Wire for TcpStream {
+    fn send_message(&mut self, magic: Magic, msg: NetworkMessage) -> Res<()> {
+        self.write_all(&serialize(&RawNetworkMessage::new(magic, msg))).map_err(io)
     }
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).map_err(io)?;
-    let command = std::str::from_utf8(&head[4..16]).unwrap_or("").trim_end_matches('\0');
-    Ok(match command {
-        "version" => Msg::Version(deserialize_partial::<VersionMessage>(&payload).map_err(err)?.0),
-        "verack" => Msg::Verack,
-        "ping" => Msg::Ping(deserialize_partial::<u64>(&payload).map_err(err)?.0),
-        "block" => Msg::Block(Box::new(deserialize(&payload).map_err(err)?)),
-        "notfound" => Msg::NotFound,
-        "cfheaders" => Msg::CFHeaders(deserialize(&payload).map_err(err)?),
-        "cfilter" => Msg::CFilter(deserialize(&payload).map_err(err)?),
-        _ => Msg::Other,
-    })
+
+    fn receive_message(&mut self) -> Res<Msg> {
+        let mut head = [0u8; 24];
+        self.read_exact(&mut head).map_err(io)?;
+        let len = u32::from_le_bytes(head[16..20].try_into().unwrap()) as usize;
+        if len > 32 * 1024 * 1024 {
+            return Err("a peer sent an oversized message".into());
+        }
+        let mut payload = vec![0u8; len];
+        self.read_exact(&mut payload).map_err(io)?;
+        let command = std::str::from_utf8(&head[4..16]).unwrap_or("").trim_end_matches('\0');
+        Ok(match command {
+            "version" => Msg::Version(deserialize_partial::<VersionMessage>(&payload).map_err(err)?.0),
+            "verack" => Msg::Verack,
+            "ping" => Msg::Ping(deserialize_partial::<u64>(&payload).map_err(err)?.0),
+            "block" => Msg::Block(Box::new(deserialize(&payload).map_err(err)?)),
+            "notfound" => Msg::NotFound,
+            "cfheaders" => Msg::CFHeaders(deserialize(&payload).map_err(err)?),
+            "cfilter" => Msg::CFilter(deserialize(&payload).map_err(err)?),
+            _ => Msg::Other,
+        })
+    }
 }
 
 /// Ask a handshaken peer for one block (with witnesses), wait for it.
 /// Nothing else is asked or told: no address, no height, no other block.
-fn request_block(stream: &mut TcpStream, magic: Magic, hash: BlockHash) -> Res<Block> {
+fn request_block(stream: &mut PeerConn, magic: Magic, hash: BlockHash) -> Res<Block> {
     send(stream, magic, NetworkMessage::GetData(vec![Inventory::WitnessBlock(hash)]))?;
     loop {
         match receive(stream)? {
             Msg::Block(b) if b.block_hash() == hash => return Ok(*b),
-            Msg::NotFound => return Err("the peer doesn't have that block".into()),
+            Msg::NotFound => return Err(NO_BLOCK.into()),
             Msg::Ping(n) => send(stream, magic, NetworkMessage::Pong(n))?,
             _ => {}
         }
@@ -3090,7 +3224,7 @@ fn request_block(stream: &mut TcpStream, magic: Magic, hash: BlockHash) -> Res<B
 
 /// Version and verack, as a plain node that relays nothing, from nowhere,
 /// at no height; the peer must offer `need`. What it offers.
-fn handshake(stream: &mut TcpStream, magic: Magic, need: ServiceFlags) -> Res<ServiceFlags> {
+fn handshake(stream: &mut PeerConn, magic: Magic, need: ServiceFlags) -> Res<ServiceFlags> {
     let nowhere = PeerAddress::new(&"0.0.0.0:0".parse().unwrap(), ServiceFlags::NONE);
     let now = std::time::UNIX_EPOCH.elapsed().map(|d| d.as_secs() as i64).unwrap_or(0);
     let mut version = VersionMessage::new(
@@ -3127,8 +3261,60 @@ fn handshake(stream: &mut TcpStream, magic: Magic, need: ServiceFlags) -> Res<Se
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn v2_short_messages_fail_without_panic() {
+        assert!(decode_v2(&[]).is_err());
+        assert!(decode_v2(&[0]).is_err());
+        assert!(decode_v2(&[0; 12]).is_err());
+        let verack = bip324::serde::serialize(NetworkMessage::Verack);
+        assert!(matches!(decode_v2(&verack), Ok(NetworkMessage::Verack)));
+    }
+
+    #[test]
+    fn v2_peer_serves_filters_and_block() {
+        let network = Network::Regtest;
+        let magic = Magic::from(network);
+        let block = bdk_wallet::bitcoin::constants::genesis_block(network);
+        let hash = block.block_hash();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            let reader = std::io::BufReader::new(socket.try_clone().unwrap());
+            let mut v2 = V2Protocol::new(network, V2Role::Responder, None, None, reader, socket).unwrap();
+            let read = |v2: &mut Encrypted| bip324::serde::deserialize(v2.read().unwrap().contents()).unwrap();
+            let write = |v2: &mut Encrypted, msg| v2.write(&V2Payload::genuine(bip324::serde::serialize(msg))).unwrap();
+            assert!(matches!(read(&mut v2), NetworkMessage::Version(_)));
+            let nowhere = PeerAddress::new(&"0.0.0.0:0".parse().unwrap(), ServiceFlags::NONE);
+            let services = ServiceFlags::NETWORK | ServiceFlags::COMPACT_FILTERS | ServiceFlags::P2P_V2;
+            let version = VersionMessage::new(services, 0, nowhere.clone(), nowhere, 1, "/v2-test/".into(), 0);
+            write(&mut v2, NetworkMessage::Version(version));
+            write(&mut v2, NetworkMessage::Verack);
+            assert!(matches!(read(&mut v2), NetworkMessage::Verack));
+            assert!(matches!(read(&mut v2), NetworkMessage::GetCFHeaders(_)));
+            write(&mut v2, NetworkMessage::CFHeaders(CFHeaders {
+                filter_type: 0,
+                stop_hash: hash,
+                previous_filter_header: bdk_wallet::bitcoin::bip158::FilterHeader::all_zeros(),
+                filter_hashes: vec![FilterHash::hash(&[0])],
+            }));
+            assert!(matches!(read(&mut v2), NetworkMessage::GetCFilters(_)));
+            write(&mut v2, NetworkMessage::CFilter(CFilter { filter_type: 0, block_hash: hash, filter: vec![0] }));
+            assert!(matches!(read(&mut v2), NetworkMessage::GetData(_)));
+            write(&mut v2, NetworkMessage::Block(block));
+        });
+        let mut peer = connect(&Peers::Clear, &address, magic, ServiceFlags::COMPACT_FILTERS, true).unwrap();
+        assert!(matches!(peer.transport, Transport::V2(_)));
+        assert!(peer.services.has(ServiceFlags::P2P_V2));
+        assert_eq!(filter_hashes(&mut peer, magic, 0, &[hash]).unwrap(), vec![FilterHash::hash(&[0])]);
+        assert_eq!(filters_from(&mut peer, magic, 0, &[hash], None).unwrap().len(), 1);
+        assert_eq!(request_block(&mut peer, magic, hash).unwrap().block_hash(), hash);
+        server.join().unwrap();
+    }
 
     /// Two spellings of the same peer are one: a pool tries it once, and a
     /// second connection to it isn't counted as another filter peer (the
@@ -3152,9 +3338,9 @@ mod tests {
         let conn = || TcpStream::connect(at).unwrap();
         let wanted = std::sync::atomic::AtomicUsize::new(0);
         let mut conns = vec![];
-        add_filter_peer(&mut conns, &wanted, (a.clone(), conn()));
-        add_filter_peer(&mut conns, &wanted, ("[::ffff:1.2.3.4]:8333".into(), conn()));
-        add_filter_peer(&mut conns, &wanted, ("5.6.7.8:8333".into(), conn()));
+        add_filter_peer(&mut conns, &wanted, (a.clone(), PeerConn::v1(conn())));
+        add_filter_peer(&mut conns, &wanted, ("[::ffff:1.2.3.4]:8333".into(), PeerConn::v1(conn())));
+        add_filter_peer(&mut conns, &wanted, ("5.6.7.8:8333".into(), PeerConn::v1(conn())));
         assert_eq!(conns.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), vec![a.as_str(), "5.6.7.8:8333"]);
         assert_eq!(wanted.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -3307,6 +3493,92 @@ mod tests {
         addr
     }
 
+    /// A v1 peer offering `services`, which hangs up on a v2 handshake, and
+    /// how many of those it got: the first bytes of a v1 message are the
+    /// network's magic, of a v2 handshake a random key. Asked for headers,
+    /// it has none to add (said to every message it doesn't know).
+    pub(crate) fn v1_peer(magic: Magic, services: ServiceFlags) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = tries.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let Ok(mut s) = s else { return };
+                let mut first = [0u8; 4];
+                if s.peek(&mut first).is_err() || first != magic.to_bytes() {
+                    n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    continue;
+                }
+                std::thread::spawn(move || {
+                    let nowhere = PeerAddress::new(&"0.0.0.0:0".parse().unwrap(), ServiceFlags::NONE);
+                    let mut v = VersionMessage::new(services, 0, nowhere.clone(), nowhere, 1, "/v1/".into(), 0);
+                    v.version = 70016; // the oldest kyoto takes
+                    let _ = send(&mut s, magic, NetworkMessage::Version(v)).and_then(|_| send(&mut s, magic, NetworkMessage::Verack));
+                    while let Ok(m) = receive(&mut s) {
+                        if matches!(m, Msg::Other) {
+                            let _ = send(&mut s, magic, NetworkMessage::Headers(vec![]));
+                        }
+                    }
+                });
+            }
+        });
+        (addr, tries)
+    }
+
+    /// Your own node without v2 is reached over v1, and v2 isn't tried on it
+    /// again; one that offers v2 but failed at it gets v2 first every time.
+    #[test]
+    fn own_peer_falls_back_to_v1_and_is_remembered() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let network = Network::Regtest;
+        let (old, tries) = v1_peer(Magic::from(network), ServiceFlags::COMPACT_FILTERS);
+        for _ in 0..3 {
+            assert!(peer_services(&old, None, network).unwrap().has(ServiceFlags::COMPACT_FILTERS));
+        }
+        assert_eq!(tries.load(SeqCst), 1);
+
+        let (glitchy, tries) = v1_peer(Magic::from(network), ServiceFlags::COMPACT_FILTERS | ServiceFlags::P2P_V2);
+        for _ in 0..3 {
+            peer_services(&glitchy, None, network).unwrap();
+        }
+        assert_eq!(tries.load(SeqCst), 3);
+
+        // updated since: the v1 connection says so, and the next tries v2
+        V1_ONLY.lock().unwrap().insert(endpoint(&glitchy));
+        peer_services(&glitchy, None, network).unwrap();
+        assert_eq!(tries.load(SeqCst), 3);
+        peer_services(&glitchy, None, network).unwrap();
+        assert_eq!(tries.load(SeqCst), 4);
+    }
+
+    /// Blocks your own pruned node no longer has come from other peers
+    /// through the proxy, also when your node is at a local address and so
+    /// dialed directly: those peers never see this computer's IP address.
+    #[test]
+    fn pruned_blocks_go_through_the_proxy_for_a_local_node() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let counting = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let (addr, seen) = (listener.local_addr().unwrap().to_string(), std::sync::Arc::new(AtomicUsize::new(0)));
+            let n = seen.clone();
+            std::thread::spawn(move || {
+                for s in listener.incoming() {
+                    n.fetch_add(1, SeqCst);
+                    drop(s);
+                }
+            });
+            (addr, seen)
+        };
+        let ((proxy, proxied), (own, _), (other, dialed)) = (counting(), counting(), counting());
+        let hash = bdk_wallet::bitcoin::constants::genesis_block(Network::Regtest).block_hash();
+        let node = Node::from_peers(Network::Regtest, (0, vec![hash]), &format!("socks5://{proxy}"), Some((own, ServiceFlags::NETWORK_LIMITED))).unwrap();
+        node.seeds.set(vec![other]).unwrap();
+        assert!(node.fetch_pruned(&[BlockId { height: 0, hash }], 0, 1, |_, _| Ok(())).is_err());
+        assert!(proxied.load(SeqCst) > 0);
+        assert_eq!(dialed.load(SeqCst), 0);
+    }
+
     /// A long sync drops more filter peers than the address book has: the
     /// scout goes over the addresses again, as long as a round reached one.
     #[test]
@@ -3346,7 +3618,7 @@ mod tests {
         // runner) takes one, and none would be slow
         let fast = fake_filter_peer_paced(magic, hashes.clone(), false, Duration::from_millis(200));
         let silent = fake_filter_peer(magic, hashes.clone(), true);
-        let mut conns = vec![("fast".to_string(), TcpStream::connect(fast).unwrap()), ("silent".to_string(), TcpStream::connect(silent).unwrap())];
+        let mut conns = vec![("fast".to_string(), PeerConn::v1(TcpStream::connect(fast).unwrap())), ("silent".to_string(), PeerConn::v1(TcpStream::connect(silent).unwrap()))];
         let mut got = Got::new(hashes.len(), RANGE);
         let scripts = [ScriptBuf::from_bytes(vec![0x51])];
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -3370,7 +3642,7 @@ mod tests {
         let hashes: Vec<BlockHash> = (0..2 * RANGE as u32).map(|i| BlockHash::hash(&i.to_le_bytes())).collect();
         let claims = vec![vec![FilterHash::hash(&[0u8])]; hashes.len()];
         let silent = || TcpStream::connect(fake_filter_peer(magic, hashes.clone(), true)).unwrap();
-        let mut conns = vec![("a".to_string(), silent()), ("b".to_string(), silent())];
+        let mut conns = vec![("a".to_string(), PeerConn::v1(silent())), ("b".to_string(), PeerConn::v1(silent()))];
         let mut got = Got::new(hashes.len(), RANGE);
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let later = |stop: std::sync::Arc<AtomicBool>| {
@@ -3384,8 +3656,8 @@ mod tests {
         download(&mut conns, magic, 0, &hashes, &claims, &[ScriptBuf::from_bytes(vec![0x51])], &mut got, None, &mut HashMap::new(), &stop, &mut |_| {});
         assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
 
-        let mut conn = silent();
-        let socks = [conn.try_clone().unwrap()];
+        let mut conn = PeerConn::v1(silent());
+        let socks = [conn.socket().try_clone().unwrap()];
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         later(stop.clone());
         let t = std::time::Instant::now();
@@ -3403,10 +3675,10 @@ mod tests {
         // long enough that a stall on a busy CI runner (Windows sleeps in
         // ~16 ms steps) doesn't make a fast peer look 4x slower
         let fast = Duration::from_millis(50);
-        let mut conns: Vec<(String, TcpStream)> = (0..5)
+        let mut conns: Vec<(String, PeerConn)> = (0..5)
             .map(|i| {
                 let pause = if i == 4 { fast * 10 } else { fast };
-                (format!("peer{i}"), TcpStream::connect(fake_filter_peer_paced(magic, hashes.clone(), false, pause)).unwrap())
+                (format!("peer{i}"), PeerConn::v1(TcpStream::connect(fake_filter_peer_paced(magic, hashes.clone(), false, pause)).unwrap()))
             })
             .collect();
         let mut got = Got::new(hashes.len(), RANGE);
@@ -3462,7 +3734,7 @@ mod tests {
                 }
             }
         });
-        let mut conns = vec![("peer".to_string(), TcpStream::connect(addr).unwrap())];
+        let mut conns = vec![("peer".to_string(), PeerConn::v1(TcpStream::connect(addr).unwrap()))];
         let mut got = Got::new(hashes.len(), RANGE);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let bad = download(&mut conns, magic, 0, &hashes, &claims, &[ScriptBuf::from_bytes(vec![0x51])], &mut got, None, &mut HashMap::new(), &stop, &mut |_| {});
@@ -3479,8 +3751,8 @@ mod tests {
         let magic = Magic::from(Network::Regtest);
         let hashes: Vec<BlockHash> = (0..6 * RANGE as u32).map(|i| BlockHash::hash(&i.to_le_bytes())).collect();
         let claims = vec![vec![FilterHash::hash(&[0u8])]; hashes.len()];
-        let mut conns: Vec<(String, TcpStream)> =
-            (0..3).map(|i| (format!("peer{i}"), TcpStream::connect(fake_filter_peer(magic, hashes.clone(), false)).unwrap())).collect();
+        let mut conns: Vec<(String, PeerConn)> =
+            (0..3).map(|i| (format!("peer{i}"), PeerConn::v1(TcpStream::connect(fake_filter_peer(magic, hashes.clone(), false)).unwrap()))).collect();
         let (now, later) = hashes.split_at(4 * RANGE);
         let next = Ahead::new(4 * RANGE as u32, 2);
         next.hashes.set(later.to_vec()).unwrap();
@@ -3594,7 +3866,7 @@ mod tests {
     #[test]
     fn node_urls() {
         let (url, auth) = parse_url("bitcoind://alice:pw@127.0.0.1:18443", Network::Regtest).unwrap();
-        assert_eq!((url.as_str(), auth.as_str()), ("http://127.0.0.1:18443/", "alice:pw"));
+        assert_eq!((url.as_str(), auth.as_str()), ("http://127.0.0.1:18443/", "Basic YWxpY2U6cHc="));
         let (url, _) = parse_url("bitcoind://u:p@node.local", Network::Bitcoin).unwrap();
         assert_eq!(url, "http://node.local:8332/");
         let (url, _) = parse_url("bitcoind://u:p@[::1]", Network::Signet).unwrap();
@@ -3602,9 +3874,41 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("companion-cookie-{}", std::process::id()));
         std::fs::write(&dir, "__cookie__:abc\n").unwrap();
         let (_, auth) = parse_url(&format!("bitcoind://127.0.0.1?cookie={}", dir.display()), Network::Signet).unwrap();
-        assert_eq!(auth, "__cookie__:abc");
+        assert_eq!(auth, format!("Basic {}", B64.encode("__cookie__:abc")));
         std::fs::remove_file(&dir).unwrap();
         assert!(parse_url("bitcoind://127.0.0.1?cookie=/nonexistent/.cookie", Network::Signet).unwrap_err().contains("cookie"));
+        let (url, auth) = parse_url("bitcoind://192.168.1.18?token=abcdef012345", Network::Testnet).unwrap();
+        assert_eq!((url.as_str(), auth.as_str()), ("http://192.168.1.18:18332/", "Bearer abcdef012345"));
+        assert!(parse_url("bitcoind://node?token=", Network::Bitcoin).is_err());
+        assert!(parse_url("bitcoind://node?token=not-hex", Network::Bitcoin).is_err());
+        assert!(parse_url("bitcoind://u:p@node?token=abcdef", Network::Bitcoin).is_err());
+        assert!(parse_url("bitcoind://node?cookie=/tmp/.cookie&token=abcdef", Network::Bitcoin).is_err());
+    }
+
+    #[test]
+    fn rpc_sends_bearer_token() {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut headers = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" { break; }
+                headers.push(line);
+            }
+            assert!(headers.iter().any(|line| line.eq_ignore_ascii_case("authorization: Bearer abcdef012345\r\n")), "{headers:?}");
+            let body = r#"{"result":1,"error":null,"id":0}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let (url, auth_header) = parse_url(&format!("bitcoind://{addr}?token=abcdef012345"), Network::Regtest).unwrap();
+        let rpc = Rpc { url, auth_header };
+        assert_eq!(rpc.call("getblockcount", json!([])).unwrap(), json!(1));
+        server.join().unwrap();
     }
 
     /// More addresses are tested from where those near the end were first

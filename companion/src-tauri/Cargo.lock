@@ -3159,6 +3159,7 @@ dependencies = [
  "bdk_esplora",
  "bdk_wallet",
  "bip157",
+ "bip324",
  "liblzma",
  "minreq 3.0.0",
  "nokhwa",

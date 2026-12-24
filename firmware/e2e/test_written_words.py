@@ -1,6 +1,7 @@
 """Scan seed: one screen for a SeedQR or a written backup. Written words are
-never read by themselves: a tap on the shutter or the picture arms it, and the
-picture is taken once the view then holds still. A QR never starts it.
+never read by themselves: a tap on the shutter arms it, and the picture is
+taken once the view then holds still. A picture tap triggers AE/AF, not the
+shutter. A QR never starts it.
 
 The page is a public test seed (handwriting/make_page.py). Never real funds.
 """
@@ -29,14 +30,24 @@ def test_written_page_waits_for_the_shutter(dev):
     dev.wait_for(lambda: dev.screen == "PAGE_FOUND", ms=2000, what="the words to be found")
     assert "found" in dev.text()
 
-    # Retake: the live camera again, and again nothing until a tap; one on the picture will do.
+    # Retake: the live camera again, and again nothing until the shutter is tapped.
     dev.wait(200)   # past the fade-in: a tap during it is dropped
     dev.tap("Retake")
     assert dev.screen == "SCAN_SEED"
     dev.wait(5000)
     assert dev.screen == "SCAN_SEED", dev.text()
-    dev.cmd("tap 120 138")   # the middle of the picture
+    dev.shutter()
     dev.wait_for(lambda: dev.screen == "PAGE_FOUND", ms=2000, what="the words to be found again")
+
+
+def test_picture_tap_triggers_camera_not_shutter(dev):
+    dev.tap("Scan")
+    dev.show_page(PAGE)
+    dev.wait(300)
+    dev.cmd("tap 120 138")   # middle of the picture: AE/AF trigger
+    dev.wait(200)
+    assert dev.screen == "SCAN_SEED", dev.text()
+    assert dev.ring() == 0 and "Hold still" not in dev.texts(), dev.text()
 
 
 def test_moving_after_the_tap_starts_the_wait_over(dev, tmp_path):

@@ -8,9 +8,11 @@ PIN = "123456"
 
 
 def pin(dev):
+    if dev.has_key("123"):
+        dev.key("123")
     for d in PIN:
-        dev.tap(d)
-    dev.tap("OK")
+        dev.key(d)
+    dev.key("OK")
 
 
 def wait_screen(dev, name, ms=3000):
@@ -26,6 +28,10 @@ def test_seedkeeper_load_from_new_load_seed(dev):
     pin(dev)
     wait_screen(dev, "WALLET")
     assert fingerprint_on_screen(dev) == Seed("abandon " * 11 + "about").fingerprint
+    # The hamburger menu is still reachable once a seed is loaded (Wallet).
+    dev.cmd("tap 220 20")
+    assert dev.screen == "HOME_MENU"
+    assert "Power off" in dev.texts() and "SeedKeeper" in dev.texts()
 
 
 def test_seedkeeper_new_reviews_then_loads(dev):
@@ -43,6 +49,21 @@ def test_seedkeeper_new_reviews_then_loads(dev):
     assert "Seed ready" in dev.text()
     dev.tap("Use it")
     assert dev.screen == "WALLET" and "SeedKeeper" not in dev.text()
+
+
+def test_seedkeeper_pin_accepts_letters(dev):
+    dev.tap("New / Load seed")
+    dev.tap("SeedKeeper load")
+    assert dev.screen == "SK_PIN" and "SeedKeeper PIN" in dev.text()
+    dev.key("abc")
+    for ch in "abcd":
+        dev.key(ch)
+    assert "****_" in dev.text()
+    for _ in range(4):
+        dev.key("Del")
+    pin(dev)
+    wait_screen(dev, "WALLET")
+    assert fingerprint_on_screen(dev) == Seed("abandon " * 11 + "about").fingerprint
 
 
 def test_seedkeeper_hub_identify_info_and_secrets(dev):

@@ -107,7 +107,11 @@ static void show(lv_obj_t *scr) {
     }
     lv_obj_add_event_cb(scr, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
     // No fade when the display was just turned: the screen before is laid out for the other way.
-    lv_screen_load_anim(scr, turned ? LV_SCR_LOAD_ANIM_NONE : LV_SCR_LOAD_ANIM_FADE_IN, turned ? 0 : 120, 0, true);
+    // The card busy screen loads instantly: its 80ms timer then blocks on
+    // NFC inside the timer callback, which must not overlap an unfinished
+    // fade/old PIN screen (observed as the PIN page bleeding through).
+    bool instant = turned || current == UI_SK_BUSY;
+    lv_screen_load_anim(scr, instant ? LV_SCR_LOAD_ANIM_NONE : LV_SCR_LOAD_ANIM_FADE_IN, instant ? 0 : 120, 0, true);
     turned = false;
 }
 
@@ -480,16 +484,10 @@ static void menu_dots(lv_obj_t *bar) {
     }
 }
 
-static void build_home() {
-    lv_obj_t *scr = screen();
-    lv_obj_t *logo = lv_image_create(scr);
-    lv_image_set_src(logo, &goldfish_logo);
-    // Logo, name and tagline (about 116px tall) centred in the 176px above Enter words.
-    lv_obj_align(logo, LV_ALIGN_TOP_MID, 0, 16);
-    lv_obj_align(text(scr, "goldfish", &rethink_32, TEXT), LV_ALIGN_TOP_MID, 0, 74);
-    lv_obj_align(para(scr, "Sign and forget."), LV_ALIGN_TOP_MID, 0, 114);
-    // Top-right hamburger menu (Nexus UI revisions, bootstrap §4.9):
-    // PowerOff and SeedKeeper; Analyze device / Settings are deferred.
+// Top-right hamburger menu (Nexus UI revisions, bootstrap §4.9): PowerOff
+// and SeedKeeper; Analyze device / Settings are deferred.  Available on Home
+// before a seed and on Wallet once one is loaded.
+static void home_menu_button(lv_obj_t *scr) {
     lv_obj_t *menu = lv_button_create(scr);
     lv_obj_remove_style_all(menu);
     lv_obj_set_size(menu, 44, 40);
@@ -509,6 +507,17 @@ static void build_home() {
         lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
         lv_obj_align(bar, LV_ALIGN_CENTER, 0, i * 6);
     }
+}
+
+static void build_home() {
+    lv_obj_t *scr = screen();
+    lv_obj_t *logo = lv_image_create(scr);
+    lv_image_set_src(logo, &goldfish_logo);
+    // Logo, name and tagline (about 116px tall) centred in the 176px above Enter words.
+    lv_obj_align(logo, LV_ALIGN_TOP_MID, 0, 16);
+    lv_obj_align(text(scr, "goldfish", &rethink_32, TEXT), LV_ALIGN_TOP_MID, 0, 74);
+    lv_obj_align(para(scr, "Sign and forget."), LV_ALIGN_TOP_MID, 0, 114);
+    home_menu_button(scr);
     // The board has no Wi-Fi or Bluetooth hardware, and this firmware has no USB stack
     // (USB is power only): say so where a phone shows its radios.
     lv_obj_t *radios = text(scr, ICON_WIFI_OFF "  " ICON_BT_OFF, &inter_13, TEXT_3);
@@ -1084,8 +1093,10 @@ static void build_scan(ScanMode mode) {
         else lv_obj_add_flag(scan_stats, LV_OBJ_FLAG_HIDDEN);
         if (scan_hints) lv_obj_add_flag(scan_hints, LV_OBJ_FLAG_HIDDEN);   // it would sit under the readout
     }, LV_EVENT_LONG_PRESSED, nullptr);
-    // Scan seed: a tap on the picture is the shutter too (a short tap: a long one is the readout)
-    if (seed) lv_obj_add_event_cb(preview_img, [](lv_event_t *) { ui_shutter(); }, LV_EVENT_SHORT_CLICKED, nullptr);
+    // Tap on the picture (not the zoom chip) triggers a fresh AE/AF on every
+    // scanner.  Scan seed's shutter disc below the picture is the capture
+    // button; a tap on the picture itself no longer arms the shutter.
+    lv_obj_add_event_cb(preview_img, [](lv_event_t *) { platform_camera_trigger(); }, LV_EVENT_SHORT_CLICKED, nullptr);
     zoom_chip = nullptr;
     if (!seed) {
         zoom_chip = chip(scr, "1x", TEXT, SURFACE);
@@ -1094,7 +1105,6 @@ static void build_scan(ScanMode mode) {
         lv_obj_add_flag(zoom_chip, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_ext_click_area(zoom_chip, 10);
         lv_obj_add_event_cb(zoom_chip, [](lv_event_t *) { ui_scan_zoom(); }, LV_EVENT_CLICKED, nullptr);
-        lv_obj_add_event_cb(preview_img, [](lv_event_t *) { ui_scan_zoom(); }, LV_EVENT_SHORT_CLICKED, nullptr);
     }
     // a seed: a square as tall as the preview (a QR, or a written page, is still read anywhere in the picture)
     if (seed) corners(scr, W / 2, BAR + PREV_H / 2, PREV_H - 16, PREV_H - 16);
@@ -1213,6 +1223,7 @@ static lv_obj_t *quiet_link(lv_obj_t *parent, const char *s, lv_event_cb_t cb, v
 // one step away.
 static void build_wallet() {
     lv_obj_t *scr = screen();
+    home_menu_button(scr);
     bool pass = wallet_has_passphrase();
     const MsInfo *ms = multisig_info();   // a multisig wallet is loaded for this seed
     uint8_t wfp[4];
@@ -1530,7 +1541,7 @@ static void build_wallet_options() {
         {ICON_QR, "Back up", "Back up your seed", backup_options_cb, nullptr},
         {ICON_KEY, "Child seed", "Derived from this one", child_start_cb, nullptr},
         {ICON_COINS, "Network", wallet_testnet() ? "Testnet" : "Mainnet", go_cb, GO(UI_NETWORK)},
-        {ICON_TRASH, "Forget seed", "Unplugging does it too", go_cb, GO(UI_WIPE_CONFIRM)},
+        {ICON_TRASH, "Forget seed", "Power off does it too", go_cb, GO(UI_WIPE_CONFIRM)},
     };
     const int groups[] = {3, 2, 2};
     int at = 0;
@@ -4969,6 +4980,8 @@ static uint16_t sk_delete_id;
 static uint16_t sk_saved_id;
 static lv_timer_t *sk_timer;
 static lv_obj_t *sk_pin_lbl, *sk_pin_hint;
+static int sk_pin_layer;
+static lv_obj_t *sk_pin_kb;
 static lv_obj_t *sk_label_field, *sk_label_kb;
 
 static void sk_card_ui_close() {
@@ -5022,11 +5035,18 @@ void ui_sk_pin_key(int k) {
     if (ui_current() != UI_SK_PIN) return;
     size_t n = strlen(sk_pin);
     if (k < 0) { if (n) sk_pin[n - 1] = 0; }
-    else if (k <= 9 && n < SEEDKEEPER_PIN_MAX) { sk_pin[n] = char('0' + k); sk_pin[n + 1] = 0; }
-    if (sk_pin_hint) lv_obj_set_style_text_color(sk_pin_hint, TEXT_3, 0);
+    else if (k <= 9) {
+        if (n < SEEDKEEPER_PIN_MAX) { sk_pin[n] = char('0' + k); sk_pin[n + 1] = 0; }
+    } else if (k >= 0x20 && k <= 0x7e && n < SEEDKEEPER_PIN_MAX) {
+        sk_pin[n] = char(k);
+        sk_pin[n + 1] = 0;
+    }
+    if (sk_pin_hint) {
+        lv_obj_set_style_text_color(sk_pin_hint, TEXT_3, 0);
+        lv_label_set_text(sk_pin_hint, "Enter card PIN (4-16 characters)");
+    }
     sk_pin_refresh();
 }
-static void sk_pin_digit_cb(lv_event_t *e) { ui_sk_pin_key((int)(intptr_t)lv_event_get_user_data(e)); }
 static void sk_pin_back_cb(lv_event_t *) {
     UiScreen back = sk_pin_back;
     ui_goto(back);
@@ -5036,7 +5056,7 @@ static void sk_pin_ok_cb(lv_event_t *) {
     size_t n = strlen(sk_pin);
     if (n < SEEDKEEPER_PIN_MIN || n > SEEDKEEPER_PIN_MAX) {
         if (sk_pin_hint) {
-            lv_label_set_text_fmt(sk_pin_hint, "PIN must be %d to %d digits",
+            lv_label_set_text_fmt(sk_pin_hint, "PIN must be %d to %d characters",
                                   SEEDKEEPER_PIN_MIN, SEEDKEEPER_PIN_MAX);
             lv_obj_set_style_text_color(sk_pin_hint, RED, 0);
         }
@@ -5047,28 +5067,65 @@ static void sk_pin_ok_cb(lv_event_t *) {
 }
 void ui_sk_pin_ok() { sk_pin_ok_cb(nullptr); }
 
+/* Card PINs are opaque 4..16-byte strings (Krux PIN_KEYSETS: letters,
+ * digits and symbols; the applet stores raw bytes), so the PIN screen uses
+ * the standard text keyboard, not a numeric pad (matches kern's SeedKeeper
+ * page).  The keyboard defaults to the digits/symbols layer for convenience;
+ * abc/ABC/#+= switch layers. */
+static void sk_pin_set_layer(int layer) {
+    sk_pin_layer = layer;
+    if (!sk_pin_kb) return;
+    lv_buttonmatrix_set_map(sk_pin_kb, pass_maps[layer]);
+    static lv_buttonmatrix_ctrl_t ctrl[36];
+    int b = 0;
+    const char *const *map = pass_maps[layer];
+    for (int i = 0; map[i][0]; i++) {
+        if (!strcmp(map[i], "\n")) continue;
+        bool key = map[i][1] != 0;
+        int c = !key ? 1 : !strcmp(map[i], "space") ? 4 : !strcmp(map[i], "OK") ? 2 | LV_BUTTONMATRIX_CTRL_CHECKED : 2;
+        c |= KB_CHAR;
+        ctrl[b++] = lv_buttonmatrix_ctrl_t(c);
+    }
+    lv_buttonmatrix_set_ctrl_map(sk_pin_kb, ctrl);
+}
+static void sk_pin_kb_cb(lv_event_t *e) {
+    (void)e;
+    if (ui_current() != UI_SK_PIN || kb_sliding) return;
+    uint32_t b = lv_buttonmatrix_get_selected_button(sk_pin_kb);
+    if (b == LV_BUTTONMATRIX_BUTTON_NONE) return;
+    const char *k = lv_buttonmatrix_get_button_text(sk_pin_kb, b);
+    if (!k) return;
+    if (!strcmp(k, "OK")) { sk_pin_ok_cb(nullptr); return; }
+    if (!strcmp(k, "Del")) { ui_sk_pin_key(-1); return; }
+    if (!strcmp(k, "abc")) { sk_pin_set_layer(0); return; }
+    if (!strcmp(k, "ABC")) { sk_pin_set_layer(1); return; }
+    if (!strcmp(k, "123")) { sk_pin_set_layer(2); return; }
+    if (!strcmp(k, "#+=")) { sk_pin_set_layer(3); return; }
+    char c = !strcmp(k, "space") ? ' ' : k[1] ? 0 : k[0];
+    if (c >= 0x20 && c <= 0x7E) ui_sk_pin_key((unsigned char)c);
+}
 static void build_sk_pin() {
     lv_obj_t *scr = screen();
     topbar(scr, sk_pin_title, sk_pin_back_cb);
-    sk_pin_lbl = text(scr, "", &mono_26, TEXT);
-    lv_obj_align(sk_pin_lbl, LV_ALIGN_TOP_MID, 0, BAR + 4);
-    sk_pin_hint = text(scr, "Enter the card PIN", &inter_13, TEXT_3);
-    lv_obj_align(sk_pin_hint, LV_ALIGN_TOP_MID, 0, BAR + 40);
+    sk_pin_hint = para(scr, "Enter card PIN (4-16 characters)", &inter_13, TEXT_3);
+    lv_obj_align(sk_pin_hint, LV_ALIGN_TOP_MID, 0, BAR + 2);
+    lv_obj_t *f = card(scr, CW, 46);
+    lv_obj_set_style_pad_all(f, 5, 0);
+    lv_obj_align(f, LV_ALIGN_TOP_MID, 0, BAR + 40);
+    sk_pin_lbl = text(f, "", &mono_16, TEXT, LV_TEXT_ALIGN_LEFT);
+    lv_label_set_long_mode(sk_pin_lbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(sk_pin_lbl, CW - 10);
+    lv_obj_align(sk_pin_lbl, LV_ALIGN_LEFT_MID, 0, 0);
     sk_pin_refresh();
-    const int GAP = 8, KW = (CW - 2 * GAP) / 3, KH = 40, Y0 = H - M - 4 * KH - 3 * GAP;
-    for (int i = 0; i < 9; i++) {
-        char d[2] = {char('1' + i), 0};
-        lv_obj_center(text(key_button(scr, M + (i % 3) * (KW + GAP), Y0 + (i / 3) * (KH + GAP), KW, KH,
-                                        sk_pin_digit_cb, i + 1), d, &mono_22, TEXT));
-    }
-    const int Y3 = Y0 + 3 * (KH + GAP);
-    lv_obj_center(text(key_button(scr, M, Y3, KW, KH, sk_pin_digit_cb, -1), "Del", &inter_15, TEXT));
-    lv_obj_center(text(key_button(scr, M + KW + GAP, Y3, KW, KH, sk_pin_digit_cb, 0), "0", &mono_22, TEXT));
-    lv_obj_t *ok = key_button(scr, M + 2 * (KW + GAP), Y3, KW, KH, sk_pin_ok_cb, 0);
-    lv_obj_set_style_bg_color(ok, TEXT, 0);
-    lv_obj_set_style_border_width(ok, 0, 0);
-    lv_obj_set_style_bg_color(ok, TEXT_2, LV_STATE_PRESSED);
-    lv_obj_center(text(ok, "OK", &inter_17_semi, BG));
+    sk_pin_kb = lv_buttonmatrix_create(scr);
+    lv_obj_set_size(sk_pin_kb, W, 4 * 44 + 8);
+    lv_obj_align(sk_pin_kb, LV_ALIGN_BOTTOM_MID, 0, 0);
+    kb_style(sk_pin_kb);
+    lv_obj_set_style_bg_color(sk_pin_kb, TEXT, LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_text_color(sk_pin_kb, BG, LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_bg_color(sk_pin_kb, TEXT_2, LV_PART_ITEMS | LV_STATE_CHECKED | LV_STATE_PRESSED);
+    lv_obj_add_event_cb(sk_pin_kb, sk_pin_kb_cb, LV_EVENT_VALUE_CHANGED, nullptr);
+    sk_pin_set_layer(2);
     show(scr);
 }
 
@@ -5092,7 +5149,7 @@ static void build_sk_busy() {
                  LV_ALIGN_TOP_MID, 0, 232);
     show(scr);
     if (sk_timer) lv_timer_delete(sk_timer);
-    sk_timer = lv_timer_create(sk_busy_tick, 80, nullptr);
+    sk_timer = lv_timer_create(sk_busy_tick, 150, nullptr);
     lv_timer_set_repeat_count(sk_timer, 1);
 }
 
@@ -5633,7 +5690,7 @@ constexpr int BRIGHT_MIN = 1;      // low enough that a webcam doesn't overexpos
 constexpr int BRIGHT_EDGE = 24;    // a drag must start this close to the top
 constexpr int BRIGHT_PULL = 32;    // and come down this far
 constexpr int BRIGHT_H = 92;
-static int brightness = 100;
+static int brightness = 50;
 // The slider has no padding to keep its knob inside the track: padding would
 // also start the fill 14px in, a notch at the track's left end. Instead its
 // value stops half a knob short of each end; the setting maps to that stretch.

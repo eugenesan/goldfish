@@ -59,6 +59,10 @@ void platform_camera_still_free();
 // auto exposure may go up to 40ms there; other scans keep it short for
 // animated QRs. The board only; a no-op in sim and web.
 void platform_camera_long_exposure(bool on);
+// Platform hook: manual AE/AF trigger (tap on the scanner picture outside the
+// zoom chip). The Nexus adapter requests a fresh camd autofocus sweep and
+// re-runs auto exposure; other targets no-op.
+void platform_camera_trigger();
 // Platform hook: Scan QR's 2x zoom, for a code too fine for the whole view:
 // while on, platform_camera_frame gives the middle of the view at twice the
 // size (still 240x180). The simulator and the browser ignore it.

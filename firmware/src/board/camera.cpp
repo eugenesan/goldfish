@@ -336,6 +336,7 @@ static const uint8_t *zoom_frame(int *width, int *height) {
     return frame;
 }
 
+void platform_camera_trigger() {} /* auto exposure is continuous on OV5640 */
 void platform_camera_zoom(bool on) { qr_zoom = on; }
 
 const uint8_t *platform_camera_frame(int *width, int *height) {

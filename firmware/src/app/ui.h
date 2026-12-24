@@ -101,7 +101,7 @@ enum UiScreen {
     UI_UPDATE,           // restart into the USB bootloader (historic simulator screen; no Home tap)
     UI_HOME_MENU,        // hamburger menu: PowerOff, SeedKeeper
     UI_POWER_OFF,        // confirm power-off: wipe RAM, then platform_power_off()
-    UI_SK_PIN,           // SeedKeeper numeric PIN keypad (4..16 digits)
+    UI_SK_PIN,           // SeedKeeper PIN text keyboard (4..16 characters)
     UI_SK_BUSY,          // "Tap the card..." prompt; runs the card operation
     UI_SK_ERROR,         // card error with Back
     UI_SK_TEXT,          // generic read-only result page (info, identify, saved/deleted)
@@ -203,7 +203,7 @@ void ui_passphrase_key(const char *key);
 // Turn screen in Enter words' and Passphrase's menu: landscape, and back.
 void ui_turn();
 // SeedKeeper flow helpers (tests/scripted screenshots use these like ui_word_key).
-void ui_sk_pin_key(int k);            // digit 0..9, -1 for Del
+void ui_sk_pin_key(int k);            // ASCII char code (legacy 0..9 digit), -1 for Del
 void ui_sk_pin_ok();
 void ui_sk_label_ok(const char *label);
 void ui_sk_choose_secret(int row);

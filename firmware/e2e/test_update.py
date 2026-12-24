@@ -65,3 +65,24 @@ def test_power_button_long_opens_power_off_and_cancel_returns(dev):
     assert dev.screen == "POWER_OFF" and "Power off?" in dev.text()
     dev.tap("Cancel")
     assert dev.screen == "ENTER_WORDS"
+
+
+def test_battery_indicator_and_poweroff_warning(dev):
+    dev.cmd("battery 42 1")
+    dev.tap("Enter words")          # rebuild Home with the gauge present
+    assert dev.screen == "ENTER_WORDS"
+    dev.back()
+    assert dev.screen == "HOME"
+    assert "42%" not in dev.text()   # percentage lives on About / power-off page
+    open_menu(dev)
+    dev.tap("Power off")
+    assert dev.screen == "POWER_OFF"
+    assert "WARNING" in dev.text() and "warm boot" in dev.text()
+    assert "Battery: 42%" in dev.text()
+    assert "Details: About page" in dev.text()
+    assert "reboot to wipe memory" in dev.text()
+    dev.tap("Cancel")
+    assert dev.screen == "HOME_MENU"
+    dev.tap("About")
+    assert dev.screen == "ABOUT" and "Battery: 42%" in dev.text()
+    dev.cmd("battery -1 0")

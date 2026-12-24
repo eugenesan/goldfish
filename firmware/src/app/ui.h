@@ -115,8 +115,7 @@ enum UiScreen {
     UI_SETTINGS_BRIGHTNESS,
     UI_SETTINGS_SCREENSAVER,
     UI_SETTINGS_SESSION,
-    UI_ABOUT,            // hamburger About: version + Analyze Device
-    UI_ANALYZE,          // Analyze Device (partition hashes + words)
+    UI_ABOUT,            // hamburger About: version, battery, Analyze Device at the end
 };
 
 void ui_build();
@@ -226,6 +225,7 @@ void ui_sk_hub_identify();
 void ui_sk_hub_list();
 void ui_sk_hub_info();
 void ui_sk_secret_open(int index);
+void ui_sk_cancel();
 // Settings state is RAM-only (stateless signer); exposed for sim/test hooks.
 void ui_settings_set_session_timeout(unsigned seconds);
 unsigned ui_settings_session_timeout();

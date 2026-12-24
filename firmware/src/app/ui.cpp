@@ -36,6 +36,7 @@ using namespace th;
 // Nexus target links components/nexus5/device_verify.c.
 extern "C" int device_verify_measure(device_verify_result_t *out) __attribute__((weak));
 extern "C" void device_verify_words4(const uint8_t sha[32], char w1[32], char w2[32], char w3[32], char w4[32]) __attribute__((weak));
+extern "C" int device_verify_light_fingerprint(uint8_t global_sha[32], uint8_t recovery_sha[32]) __attribute__((weak));
 
 static UiScreen current = UI_HOME;
 static bool fresh_backup;                // Seed loaded screen follows a checked backup
@@ -495,6 +496,66 @@ static void menu_dots(lv_obj_t *bar) {
     }
 }
 
+// Battery indication (ported from kern's ui/battery.c): LVGL battery
+// symbol + charge bolt, refreshed every 2 s.  The bolt uses the 8px
+// Montserrat so its glyph height matches the battery outline's actual
+// pixel height.  Hidden when no gauge is available.  The percentage
+// lives on About / the power-off page (battery_state_line).
+static const char *battery_icon_for(int pct) {
+    return pct >= 76 ? LV_SYMBOL_BATTERY_FULL
+           : pct >= 40 ? LV_SYMBOL_BATTERY_3
+           : pct >= 20 ? LV_SYMBOL_BATTERY_2
+           : pct >= 5 ? LV_SYMBOL_BATTERY_1
+                      : LV_SYMBOL_BATTERY_EMPTY;
+}
+static bool battery_state_line(char *buf, size_t cap) {
+    int pct = -1;
+    bool charging = false;
+    if (!platform_battery_state(&pct, &charging) || pct < 0)
+        return false;
+    snprintf(buf, cap, "Battery: %d%%%s", pct,
+             charging ? " · charging"
+                      : platform_charger_connected() ? " · charger connected" : "");
+    return true;
+}
+static void battery_update_label(lv_obj_t *row) {
+    lv_obj_t *icon = lv_obj_get_child(row, 0);
+    lv_obj_t *bolt = lv_obj_get_child(row, 1);
+    int pct = -1;
+    bool charging = false;
+    if (!platform_battery_state(&pct, &charging) || pct < 0) {
+        lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    lv_label_set_text(icon, battery_icon_for(pct));
+    lv_obj_set_style_text_color(icon,
+                                pct >= 76 ? GREEN
+                                : pct >= 40 ? TEXT
+                                : pct >= 20 ? AMBER
+                                            : RED,
+                                0);
+    if (charging)
+        lv_obj_clear_flag(bolt, LV_OBJ_FLAG_HIDDEN);
+    else
+        lv_obj_add_flag(bolt, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_HIDDEN);
+}
+static void battery_timer_cb(lv_timer_t *t) { battery_update_label((lv_obj_t *)lv_timer_get_user_data(t)); }
+static void battery_label_deleted_cb(lv_event_t *e) { lv_timer_delete((lv_timer_t *)lv_event_get_user_data(e)); }
+static lv_obj_t *battery_indicator(lv_obj_t *parent) {
+    lv_obj_t *row = lv_obj_create(parent);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(row, 1, 0);
+    text(row, "", &lv_font_montserrat_14, TEXT_3);
+    text(row, LV_SYMBOL_CHARGE, &lv_font_montserrat_8, GREEN);
+    battery_update_label(row);
+    lv_timer_t *t = lv_timer_create(battery_timer_cb, 2000, row);
+    lv_obj_add_event_cb(row, battery_label_deleted_cb, LV_EVENT_DELETE, t);
+    return row;
+}
+
 // Top-right hamburger menu (Nexus UI revisions, bootstrap §4.9): PowerOff
 // and SeedKeeper; Analyze device / Settings are deferred.  Available on Home
 // before a seed and on Wallet once one is loaded.
@@ -537,6 +598,8 @@ static void build_home() {
     lv_image_set_src(usb, &usb_off_13);
     lv_obj_update_layout(radios);
     lv_obj_align_to(usb, radios, LV_ALIGN_OUT_RIGHT_MID, 7, 0);
+    lv_obj_t *bat = battery_indicator(scr);
+    lv_obj_align_to(bat, usb, LV_ALIGN_OUT_RIGHT_MID, 7, 0);
     // Loading a seed you have: scan it or type it, grouped at the bottom.
     lv_obj_t *words = btn_ghost(scr, ICON_KEYBOARD "   Enter words", restore_cb, nullptr, TEXT);
     lv_obj_set_height(words, 48);
@@ -1658,6 +1721,8 @@ static lv_obj_t *quiet_link(lv_obj_t *parent, const char *s, lv_event_cb_t cb, v
 static void build_wallet() {
     lv_obj_t *scr = screen();
     home_menu_button(scr);
+    lv_obj_t *bat = battery_indicator(scr);
+    lv_obj_align(bat, LV_ALIGN_TOP_LEFT, 8, 6);
     bool pass = wallet_has_passphrase();
     const MsInfo *ms = multisig_info();   // a multisig wallet is loaded for this seed
     uint8_t wfp[4];
@@ -5359,7 +5424,7 @@ static void build_home_menu() {
         {ICON_CLOSE, "Power off", "Wipe and shut down", home_poweroff_cb, nullptr},
         {ICON_SHIELD, "SeedKeeper", "Card maintenance", home_seedkeeper_cb, nullptr},
         {ICON_KEYBOARD, "Settings", "Brightness, timers", go_cb, GO(UI_SETTINGS)},
-        {ICON_FINGERPRINT, "About", "Version and Analyze Device", go_cb, GO(UI_ABOUT)},
+        {ICON_FINGERPRINT, "About", "Device details", go_cb, GO(UI_ABOUT)},
     };
     for (int i = 0; i < 4; i++) {
         if (i) divider(c, i * STEP - 1);
@@ -5370,7 +5435,102 @@ static void build_home_menu() {
     show(scr);
 }
 
-static void power_off_cancel_cb(lv_event_t *) { ui_goto(power_off_back); }
+// Power-off confirmation with a light device fingerprint (ported from
+// kern's ui/power.c): a worker measures the stable-input fingerprint
+// while the page is up; the words, the About referral, the second
+// wipe-reboot note and the charger-connected warning are shown before
+// committing.  Confirm joins the worker, then wipes and powers off.
+static lv_obj_t *power_fp_label, *power_batt_label, *power_warn_label;
+static lv_timer_t *power_poll;
+static volatile bool power_done;
+static bool power_vbus;
+static int power_measure_rc = -1;
+static int power_poll_ticks;
+static uint8_t power_global_sha[32];
+#ifdef GOLDFISH_NEXUS_TARGET
+static pthread_t power_thread;
+static bool power_thread_started;
+#endif
+
+static void power_format_fingerprint() {
+    if (!power_fp_label)
+        return;
+    if (power_measure_rc != 0 || !device_verify_words4) {
+        lv_label_set_text(power_fp_label, "unavailable");
+        return;
+    }
+    char w1[32] = "", w2[32] = "", w3[32] = "", w4[32] = "";
+    device_verify_words4(power_global_sha, w1, w2, w3, w4);
+    char buf[160];
+    snprintf(buf, sizeof(buf), "%s %s %s %s", w1, w2, w3, w4);
+    lv_label_set_text(power_fp_label, buf);
+}
+
+static void power_batt_update(lv_obj_t *label) {
+    char b[64];
+    if (battery_state_line(b, sizeof(b))) {
+        lv_label_set_text(label, b);
+        lv_obj_clear_flag(label, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (power_warn_label) {
+        if (platform_charger_connected())
+            lv_obj_clear_flag(power_warn_label, LV_OBJ_FLAG_HIDDEN);
+        else
+            lv_obj_add_flag(power_warn_label, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+static void power_batt_timer_cb(lv_timer_t *t) { power_batt_update((lv_obj_t *)lv_timer_get_user_data(t)); }
+
+static void power_stop() {
+    if (power_poll) { lv_timer_delete(power_poll); power_poll = nullptr; }
+#ifdef GOLDFISH_NEXUS_TARGET
+    if (power_thread_started) {
+        pthread_join(power_thread, nullptr);
+        power_thread_started = false;
+    }
+#endif
+    power_fp_label = nullptr;
+    power_batt_label = nullptr;
+    power_warn_label = nullptr;
+}
+
+#ifdef GOLDFISH_NEXUS_TARGET
+static void *power_thread_fn(void *) {
+    uint8_t recovery_sha[32];
+    power_measure_rc = device_verify_light_fingerprint
+        ? device_verify_light_fingerprint(power_global_sha, recovery_sha)
+        : -1;
+    power_done = true;
+    return nullptr;
+}
+#endif
+
+static void power_poll_cb(lv_timer_t *) {
+    if (!power_done) {
+        if (++power_poll_ticks >= 200) {   // 20 s: give up, page stays usable
+            if (power_poll) { lv_timer_delete(power_poll); power_poll = nullptr; }
+            power_measure_rc = -2;
+            power_format_fingerprint();
+        }
+        return;
+    }
+    if (power_poll) { lv_timer_delete(power_poll); power_poll = nullptr; }
+#ifdef GOLDFISH_NEXUS_TARGET
+    if (power_thread_started) {
+        pthread_join(power_thread, nullptr);
+        power_thread_started = false;
+    }
+#endif
+    power_format_fingerprint();
+}
+
+static void power_off_cancel_cb(lv_event_t *) {
+    UiScreen back = power_off_back;
+    power_stop();
+    ui_goto(back);
+}
 static void ui_wipe_and_power_off() {
     psbt_clear();
     multisig_clear();
@@ -5381,16 +5541,64 @@ static void ui_wipe_and_power_off() {
     platform_backlight(0);
     platform_power_off();
 }
-static void power_off_confirm_cb(lv_event_t *) { ui_wipe_and_power_off(); }
+static void power_off_confirm_cb(lv_event_t *) {
+    power_stop();
+    ui_wipe_and_power_off();
+}
 static void build_power_off() {
     lv_obj_t *scr = screen();
-    lv_obj_align(icon_badge(scr, ICON_CLOSE, RED, RED_DIM, 64), LV_ALIGN_TOP_MID, 0, 44);
-    lv_obj_align(text(scr, "Power off?", &rethink_24, TEXT), LV_ALIGN_TOP_MID, 0, 126);
-    lv_obj_align(para(scr, "The seed is forgotten and the phone shuts down. Load it from your backup next time."),
-                 LV_ALIGN_TOP_MID, 0, 162);
+    power_vbus = platform_charger_connected();
+    power_done = false;
+    power_measure_rc = -1;
+    power_poll_ticks = 0;
+    memset(power_global_sha, 0, sizeof(power_global_sha));
+
+    lv_obj_t *area = scroll_area(scr, 4);
+    lv_obj_t *col = lv_obj_create(area);
+    lv_obj_remove_style_all(col);
+    lv_obj_set_width(col, CW);
+    lv_obj_set_height(col, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(col, 6, 0);
+    lv_obj_align(col, LV_ALIGN_TOP_MID, 0, 0);
+
+    lv_obj_t *badge = icon_badge(col, ICON_CLOSE, RED, RED_DIM, 44);
+    (void)badge;
+    text(col, "Power off?", &rethink_24, TEXT);
+    power_warn_label = text(col, "WARNING: USB power detected.\nDisconnect it to prevent\nwarm boot memory leakage.",
+                            &inter_15, RED);
+    lv_label_set_long_mode(power_warn_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(power_warn_label, CW);
+    if (!power_vbus)
+        lv_obj_add_flag(power_warn_label, LV_OBJ_FLAG_HIDDEN);
+    power_batt_label = text(col, "", &inter_15, TEXT_3);
+    power_batt_update(power_batt_label);
+    {
+        lv_timer_t *bt = lv_timer_create(power_batt_timer_cb, 2000, power_batt_label);
+        lv_obj_add_event_cb(power_batt_label, battery_label_deleted_cb, LV_EVENT_DELETE, bt);
+    }
+    text(col, "Device Fingerprint:", &inter_13, TEXT_3);
+    power_fp_label = text(col, "aaaaaaaa aaaaaaaa aaaaaaaa aaaaaaaa", &inter_17_semi, GREEN);
+    lv_label_set_long_mode(power_fp_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(power_fp_label, CW);
+    text(col, "Details: About page", &inter_13, TEXT_3);
+    lv_obj_t *note = para(col, "Note: This device will reboot to wipe memory before powering down.");
+    (void)note;
+
     bottom_pair(btn_ghost(scr, "Cancel", power_off_cancel_cb, nullptr, TEXT),
                 btn_danger(scr, "Power off", power_off_confirm_cb));
     show(scr);
+
+#ifdef GOLDFISH_NEXUS_TARGET
+    if (device_verify_light_fingerprint &&
+        pthread_create(&power_thread, nullptr, power_thread_fn, nullptr) == 0) {
+        power_thread_started = true;
+        power_poll = lv_timer_create(power_poll_cb, 100, nullptr);
+        return;
+    }
+#endif
+    power_format_fingerprint();
 }
 
 // ---------------------------------------------------------------- SeedKeeper card UI
@@ -5432,11 +5640,38 @@ static int sk_pin_layer;
 static lv_obj_t *sk_pin_kb;
 static lv_obj_t *sk_label_field, *sk_label_kb;
 
-static void sk_card_ui_close() {
-    if (sk_timer) { lv_timer_delete(sk_timer); sk_timer = nullptr; }
+// Card-work worker state (target): busy operations run off the UI thread
+// so Back/Cancel stay responsive while waiting for the card; cancelled
+// generations discard their result and close the card session on exit.
+static lv_timer_t *sk_poll_timer;
+static volatile bool sk_work_done;
+static volatile bool sk_work_cancelled;
+static uint32_t sk_work_gen, sk_work_current;
+static char sk_pin_copy[SEEDKEEPER_PIN_MAX + 1];
+static struct { int kind; UiScreen screen; char err[96]; } sk_result;
+static bool sk_thread_started;
+#ifdef GOLDFISH_NEXUS_TARGET
+static pthread_t sk_thread;
+#endif
+
+static void sk_close_card_now() {
     sk_card_close();
     secure_zero(sk_pin, sizeof(sk_pin));
     secure_zero(sk_pin_disp, sizeof(sk_pin_disp));
+}
+
+static void sk_card_ui_close() {
+    if (sk_timer) { lv_timer_delete(sk_timer); sk_timer = nullptr; }
+#ifdef GOLDFISH_NEXUS_TARGET
+    if (sk_thread_started && !sk_work_done) {
+        // Worker still owns the card stack: ask it to abandon the result
+        // and close on exit; the UI cleanup happens after the join.
+        sk_work_cancelled = true;
+        sk_work_gen++;
+        return;
+    }
+#endif
+    sk_close_card_now();
 }
 
 static void sk_fail(const char *msg, UiScreen back) {
@@ -5560,6 +5795,10 @@ static void build_sk_pin() {
     lv_obj_t *f = card(scr, CW, 46);
     lv_obj_set_style_pad_all(f, 5, 0);
     lv_obj_align(f, LV_ALIGN_TOP_MID, 0, BAR + 40);
+#ifdef GOLDFISH_NEXUS_TARGET
+    lv_obj_t *pin_cancel = btn_ghost(scr, "Cancel", sk_pin_back_cb, nullptr, TEXT);
+    lv_obj_align(pin_cancel, LV_ALIGN_TOP_MID, 0, BAR + 116);
+#endif
     sk_pin_lbl = text(f, "", &mono_16, TEXT, LV_TEXT_ALIGN_LEFT);
     lv_label_set_long_mode(sk_pin_lbl, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(sk_pin_lbl, CW - 10);
@@ -5578,9 +5817,22 @@ static void build_sk_pin() {
 }
 
 // --- busy prompt -----------------------------------------------------------
+static UiScreen sk_busy_back_screen() {
+    if (sk_flow == SK_FLOW_HUB_IDENTIFY || sk_flow == SK_FLOW_HUB_DELETE)
+        return UI_SK_HUB;
+    if (sk_flow == SK_FLOW_LOAD && sk_step == 1)
+        return UI_SK_LOAD_LIST;
+    return sk_pin_back;
+}
+static void sk_busy_cancel_cb(lv_event_t *) {
+    sk_work_cancelled = true;
+    sk_work_gen++;
+    ui_goto(sk_busy_back_screen());
+}
 static void sk_busy_tick(lv_timer_t *t);
 static void build_sk_busy() {
     lv_obj_t *scr = screen();
+    topbar(scr, "SeedKeeper", sk_busy_cancel_cb);
     const char *title = "Tap the card";
     const char *sub = "Hold it against the phone";
     if (sk_flow == SK_FLOW_NEW) sub = "Generating a seed on the card";
@@ -5590,11 +5842,12 @@ static void build_sk_busy() {
     else if (sk_flow == SK_FLOW_HUB_LIST) sub = "Listing secrets";
     else if (sk_flow == SK_FLOW_HUB_INFO) sub = "Reading card status";
     else if (sk_flow == SK_FLOW_HUB_DELETE) sub = "Deleting the secret";
-    lv_obj_align(icon_badge(scr, ICON_SHIELD, ACCENT, ACCENT_DIM, 64), LV_ALIGN_TOP_MID, 0, 52);
-    lv_obj_align(text(scr, title, &rethink_24, TEXT), LV_ALIGN_TOP_MID, 0, 138);
-    lv_obj_align(para(scr, sub), LV_ALIGN_TOP_MID, 0, 176);
+    lv_obj_align(icon_badge(scr, ICON_SHIELD, ACCENT, ACCENT_DIM, 64), LV_ALIGN_TOP_MID, 0, 60);
+    lv_obj_align(text(scr, title, &rethink_24, TEXT), LV_ALIGN_TOP_MID, 0, 146);
+    lv_obj_align(para(scr, sub), LV_ALIGN_TOP_MID, 0, 184);
     lv_obj_align(para(scr, "Keep the card steady until it finishes.", &inter_13, TEXT_3),
-                 LV_ALIGN_TOP_MID, 0, 232);
+                 LV_ALIGN_TOP_MID, 0, 240);
+    place_bottom(btn_ghost(scr, "Cancel", sk_busy_cancel_cb, nullptr, TEXT));
     show(scr);
     if (sk_timer) lv_timer_delete(sk_timer);
     sk_timer = lv_timer_create(sk_busy_tick, 150, nullptr);
@@ -5678,6 +5931,10 @@ static void build_sk_label() {
     lv_obj_t *f = card(scr, CW, 46);
     lv_obj_set_style_pad_all(f, 5, 0);
     lv_obj_align(f, LV_ALIGN_TOP_MID, 0, BAR + 40);
+#ifdef GOLDFISH_NEXUS_TARGET
+    lv_obj_t *label_cancel = btn_ghost(scr, "Cancel", sk_label_back_cb, nullptr, TEXT);
+    lv_obj_align(label_cancel, LV_ALIGN_TOP_MID, 0, BAR + 116);
+#endif
     sk_label_field = text(f, "", &mono_16, TEXT, LV_TEXT_ALIGN_LEFT);
     lv_label_set_long_mode(sk_label_field, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(sk_label_field, CW - 10);
@@ -5696,13 +5953,25 @@ static void build_sk_label() {
 }
 
 // --- card work -------------------------------------------------------------
-static void sk_run_busy() {
+static void sk_result_fail(const char *msg, UiScreen back) {
+    sk_result.kind = 1;
+    sk_result.screen = back;
+    snprintf(sk_result.err, sizeof(sk_result.err), "%s", msg && msg[0] ? msg : "Card error");
+}
+static void sk_result_goto(UiScreen scr_) {
+    sk_result.kind = 2;
+    sk_result.screen = scr_;
+}
+static bool sk_work_was_cancelled(uint32_t gen) {
+    return sk_work_cancelled || gen != sk_work_gen;
+}
+static void sk_work_fn(uint32_t gen) {
     char err[96] = {0};
     if (sk_flow == SK_FLOW_HUB_IDENTIFY) {
         uint8_t fp[32];
         bool is_new = false;
         if (sk_card_identify(fp, &is_new, err, sizeof(err)) != 0) {
-            sk_fail(err, UI_SK_HUB);
+            sk_result_fail(err, UI_SK_HUB);
             return;
         }
         char w1[32], w2[32], w3[32], w4[32], hex[17];
@@ -5712,19 +5981,20 @@ static void sk_run_busy() {
                  "%sCard fingerprint:\n%s %s %s %s\n\nCard ID:\n%s\n\nCheck the words match the card in your hand.",
                  is_new ? "NEW CARD\n" : "", w1, w2, w3, w4, hex);
         sk_text_back_screen = UI_SK_HUB;
-        ui_goto(UI_SK_TEXT);
+        sk_result_goto(UI_SK_TEXT);
         return;
     }
 
+    if (sk_work_was_cancelled(gen)) return;
     bool need_login = (sk_flow == SK_FLOW_LOAD && sk_step == 0) || sk_flow == SK_FLOW_NEW ||
                       sk_flow == SK_FLOW_SAVE || sk_flow == SK_FLOW_HUB_LIST ||
                       sk_flow == SK_FLOW_HUB_INFO;
     if (need_login && !sk_card_logged_in()) {
-        if (sk_card_login(sk_pin, err, sizeof(err)) != 0) {
+        if (sk_card_login(sk_pin_copy, err, sizeof(err)) != 0) {
             UiScreen back = (sk_flow == SK_FLOW_SAVE) ? UI_SK_PIN
                             : (sk_flow == SK_FLOW_HUB_LIST || sk_flow == SK_FLOW_HUB_INFO) ? UI_SK_PIN
                             : UI_SK_PIN;
-            sk_fail(err, back);
+            sk_result_fail(err, back);
             return;
         }
     }
@@ -5732,7 +6002,7 @@ static void sk_run_busy() {
         if (sk_step == 0) {
             size_t count = sizeof(sk_headers) / sizeof(sk_headers[0]);
             if (sk_card_list(sk_headers, &count, err, sizeof(err)) != 0) {
-                sk_fail(err, UI_SK_PIN);
+                sk_result_fail(err, UI_SK_PIN);
                 return;
             }
             sk_header_count = count;
@@ -5743,35 +6013,35 @@ static void sk_run_busy() {
                     sk_mnemonic_idx[sk_mnemonic_count++] = (int)i;
             }
             if (sk_mnemonic_count == 0) {
-                sk_fail("No mnemonic backups on the card", UI_SK_PIN);
+                sk_result_fail("No mnemonic backups on the card", UI_SK_PIN);
                 return;
             }
             if (sk_mnemonic_count == 1) {
                 sk_selected = sk_mnemonic_idx[0];
                 sk_step = 1;
             } else {
-                ui_goto(UI_SK_LOAD_LIST);
+                sk_result_goto(UI_SK_LOAD_LIST);
                 return;
             }
         }
+        if (sk_step == 1 && sk_work_was_cancelled(gen)) return;
         if (sk_step == 1) {
             if (sk_selected < 0 || (size_t)sk_selected >= sk_header_count) {
-                sk_fail("No secret chosen", UI_SK_PIN);
+                sk_result_fail("No secret chosen", UI_SK_PIN);
                 return;
             }
             if (sk_card_load_secret(sk_headers[sk_selected].id, err, sizeof(err)) != 0) {
-                sk_fail(err, UI_SK_PIN);
+                sk_result_fail(err, UI_SK_PIN);
                 return;
             }
-            sk_card_ui_close();
-            ui_goto(UI_WALLET);
+            sk_result_goto(UI_WALLET);
             return;
         }
     }
     if (sk_flow == SK_FLOW_NEW) {
         SeedEntropy e;
         if (sk_card_generate_seed(&e, err, sizeof(err)) != 0) {
-            sk_fail(err, UI_SK_PIN);
+            sk_result_fail(err, UI_SK_PIN);
             return;
         }
         pending = e;
@@ -5782,13 +6052,12 @@ static void sk_run_busy() {
         backup_kind = 0;
         backup_cancel = UI_NEW_SEED;
         ready_fp[0] = 0;
-        sk_card_ui_close();
-        ui_goto(UI_BACKUP_WARNING);
+        sk_result_goto(UI_BACKUP_WARNING);
         return;
     }
     if (sk_flow == SK_FLOW_SAVE) {
         if (sk_card_save_loaded(sk_label_buf, &sk_saved_id, err, sizeof(err)) != 0) {
-            sk_fail(err, UI_SK_PIN);
+            sk_result_fail(err, UI_SK_PIN);
             return;
         }
         snprintf(sk_text_title, sizeof(sk_text_title), "Saved");
@@ -5796,24 +6065,24 @@ static void sk_run_busy() {
                  "Saved on the card as secret %04x.\n\nLabel: %s\n\nLoad it again with SeedKeeper load.",
                  sk_saved_id, sk_label_buf);
         sk_text_back_screen = UI_WALLET_OPTIONS;
-        ui_goto(UI_SK_TEXT);
+        sk_result_goto(UI_SK_TEXT);
         return;
     }
     if (sk_flow == SK_FLOW_HUB_LIST) {
         size_t count = sizeof(sk_headers) / sizeof(sk_headers[0]);
         if (sk_card_list(sk_headers, &count, err, sizeof(err)) != 0) {
-            sk_fail(err, UI_SK_PIN);
+            sk_result_fail(err, UI_SK_PIN);
             return;
         }
         sk_header_count = count;
-        ui_goto(UI_SK_SECRETS);
+        sk_result_goto(UI_SK_SECRETS);
         return;
     }
     if (sk_flow == SK_FLOW_HUB_INFO) {
         kern_seedkeeper_card_status_t st;
         kern_seedkeeper_memory_status_t mem;
         if (sk_card_info(&st, &mem, err, sizeof(err)) != 0) {
-            sk_fail(err, UI_SK_PIN);
+            sk_result_fail(err, UI_SK_PIN);
             return;
         }
         snprintf(sk_text_title, sizeof(sk_text_title), "Card");
@@ -5825,33 +6094,101 @@ static void sk_run_busy() {
                  st.pin_tries_left, mem.nb_secrets, mem.total_memory, mem.free_memory,
                  mem.nb_logs_total, mem.nb_logs_avail);
         sk_text_back_screen = UI_SK_HUB;
-        ui_goto(UI_SK_TEXT);
+        sk_result_goto(UI_SK_TEXT);
         return;
     }
     if (sk_flow == SK_FLOW_HUB_DELETE) {
         if (!sk_card_logged_in() && sk_card_relogin(err, sizeof(err)) != 0) {
-            sk_fail(err, UI_SK_HUB);
+            sk_result_fail(err, UI_SK_HUB);
             return;
         }
         if (sk_card_delete(sk_delete_id, err, sizeof(err)) != 0) {
-            sk_fail(err, UI_SK_HUB);
+            sk_result_fail(err, UI_SK_HUB);
             return;
         }
         snprintf(sk_text_title, sizeof(sk_text_title), "Deleted");
         snprintf(sk_text_body, sizeof(sk_text_body), "Secret %04x was deleted from the card.", sk_delete_id);
         sk_text_back_screen = UI_SK_HUB;
-        ui_goto(UI_SK_TEXT);
+        sk_result_goto(UI_SK_TEXT);
         return;
     }
-    sk_fail("Unknown card operation", UI_HOME);
+    sk_result_fail("Unknown card operation", UI_HOME);
+}
+
+static void sk_apply_result(uint32_t gen) {
+    if (gen != sk_work_current || sk_work_cancelled || gen != sk_work_gen) {
+        sk_close_card_now();
+        return;
+    }
+    if (sk_result.kind == 1)
+        sk_fail(sk_result.err, sk_result.screen);
+    else if (sk_result.kind == 2)
+        ui_goto(sk_result.screen);
+}
+
+static void sk_poll_cb(lv_timer_t *t) {
+    if (!sk_work_done)
+        return;
+    lv_timer_delete(t);
+    if (sk_poll_timer == t) sk_poll_timer = nullptr;
+#ifdef GOLDFISH_NEXUS_TARGET
+    if (sk_thread_started) {
+        pthread_join(sk_thread, nullptr);
+        sk_thread_started = false;
+    }
+#endif
+    sk_apply_result(sk_work_current);
+}
+
+#ifdef GOLDFISH_NEXUS_TARGET
+static void *sk_thread_fn(void *arg) {
+    uint32_t gen = (uint32_t)(uintptr_t)arg;
+    sk_work_fn(gen);
+    if (sk_work_was_cancelled(gen))
+        sk_card_close();   // UI zeroes the PIN after joining
+    sk_work_done = true;
+    return nullptr;
+}
+#endif
+
+static void sk_start_work() {
+#ifdef GOLDFISH_NEXUS_TARGET
+    if (sk_thread_started && !sk_work_done) {
+        // Previous cancelled worker still owns the card: retry shortly.
+        if (sk_timer) lv_timer_delete(sk_timer);
+        sk_timer = lv_timer_create(sk_busy_tick, 150, nullptr);
+        lv_timer_set_repeat_count(sk_timer, 1);
+        return;
+    }
+    if (sk_thread_started) {
+        pthread_join(sk_thread, nullptr);
+        sk_thread_started = false;
+        sk_close_card_now();
+    }
+#endif
+    memcpy(sk_pin_copy, sk_pin, sizeof(sk_pin_copy));
+    memset(&sk_result, 0, sizeof(sk_result));
+    sk_work_done = false;
+    sk_work_cancelled = false;
+    sk_work_current = ++sk_work_gen;
+#ifdef GOLDFISH_NEXUS_TARGET
+    if (pthread_create(&sk_thread, nullptr, sk_thread_fn,
+                       (void *)(uintptr_t)sk_work_current) == 0) {
+        sk_thread_started = true;
+        sk_poll_timer = lv_timer_create(sk_poll_cb, 100, nullptr);
+        return;
+    }
+#endif
+    sk_work_fn(sk_work_current);
+    sk_thread_started = false;
+    sk_apply_result(sk_work_current);
 }
 
 static void sk_busy_tick(lv_timer_t *t) {
-    (void)t;
     if (sk_timer == t) sk_timer = nullptr;
     lv_timer_delete(t);
     if (ui_current() != UI_SK_BUSY) return;
-    sk_run_busy();
+    sk_start_work();
 }
 
 // --- error / text result ---------------------------------------------------
@@ -5998,7 +6335,7 @@ static void build_sk_hub() {
     lv_obj_align(c, LV_ALIGN_TOP_MID, 0, BAR + 2);
     struct Row { const char *icon, *title, *sub; lv_event_cb_t cb; };
     const Row rows[] = {
-        {ICON_SHIELD, "Identify card", "Check the card fingerprint", sk_hub_identify_cb},
+        {ICON_SHIELD, "Identify card", "Check ID/Fingerprint", sk_hub_identify_cb},
         {ICON_WALLET, "Secrets", "List, inspect, delete", sk_hub_list_cb},
         {ICON_HASH, "Card info", "Status and memory", sk_hub_info_cb},
     };
@@ -6108,6 +6445,7 @@ void ui_sk_hub_begin() { ui_goto(UI_SK_HUB); }
 void ui_sk_hub_identify() { sk_hub_identify_cb(nullptr); }
 void ui_sk_hub_list() { sk_hub_list_cb(nullptr); }
 void ui_sk_hub_info() { sk_hub_info_cb(nullptr); }
+void ui_sk_cancel() { sk_busy_cancel_cb(nullptr); }
 void ui_sk_secret_open(int index) {
     if (ui_current() != UI_SK_SECRETS || index < 0 || (size_t)index >= sk_header_count) return;
     sk_selected = index;
@@ -6461,25 +6799,6 @@ unsigned ui_settings_session_timeout() { return session_timeout_ms / 1000u; }
 
 // --- About / Analyze Device ---
 static void about_back_cb(lv_event_t *) { ui_goto(UI_HOME_MENU); }
-static void about_analyze_cb(lv_event_t *) { ui_goto(UI_ANALYZE); }
-
-static void build_about() {
-    lv_obj_t *scr = screen();
-    topbar(scr, "About", about_back_cb);
-    lv_obj_t *logo = lv_image_create(scr);
-    lv_image_set_src(logo, &goldfish_logo);
-    lv_obj_align(logo, LV_ALIGN_TOP_MID, 0, BAR + 8);
-    lv_obj_align(text(scr, "goldfish", &rethink_24, TEXT), LV_ALIGN_TOP_MID, 0, BAR + 62);
-    lv_obj_align(para(scr, "Sign and forget.", &inter_15, TEXT_2), LV_ALIGN_TOP_MID, 0, BAR + 96);
-    char ver[64];
-    snprintf(ver, sizeof(ver), "Version %s", FW_VERSION);
-    lv_obj_align(text(scr, ver, &mono_16, TEXT_3), LV_ALIGN_TOP_MID, 0, BAR + 124);
-    lv_obj_align(para(scr, "Stateless signer for the LG Nexus 5. Linux 7.3 LTS (supported through 2028).",
-                      &inter_13, TEXT_3), LV_ALIGN_TOP_MID, 0, BAR + 150);
-    lv_obj_t *b = btn_primary(scr, "Analyze Device", about_analyze_cb, nullptr);
-    lv_obj_align(b, LV_ALIGN_BOTTOM_MID, 0, -M);
-    show(scr);
-}
 
 // Analyze Device worker (pthread on target; immediate weak fallback on host).
 static lv_obj_t *analyze_body;
@@ -6548,9 +6867,14 @@ static void analyze_render() {
     lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(col, 10, 0);
     lv_obj_set_style_pad_bottom(col, M, 0);
-    analyze_text(col, "Compare these words and hashes with the expected image manifest. "
-                      "On an unlocked bootloader a match proves nothing; boot from fastboot to check.",
-                 &inter_13, TEXT_3);
+    analyze_text(col, analyze_res.unlocked == 1 ? "Bootloader: unlocked"
+                              : analyze_res.unlocked == 0 ? "Bootloader: locked"
+                                                          : "Bootloader: unknown",
+                 &inter_15, TEXT_2);
+    analyze_text(col, "Kernel:", &inter_15, TEXT_3);
+    analyze_text(col, analyze_res.uname_a[0] ? analyze_res.uname_a : "unavailable", &inter_15, TEXT_2);
+    analyze_text(col, "Fingerprints below are for reference only. To validate them, open this page from freshly flashed or booted using 'fastboot boot' firmware",
+                 &inter_15, TEXT_3);
     if (!analyze_res.ok)
         analyze_text(col, "Measurement incomplete: some partitions could not be read.",
                      &inter_15, RED);
@@ -6559,15 +6883,6 @@ static void analyze_render() {
     analyze_hash(col, "GPT (primary)", analyze_res.gpt_sha);
     analyze_hash(col, "Recovery (logical)", analyze_res.recovery_logical_sha);
     analyze_hash(col, "Boot (logical)", analyze_res.boot_logical_sha);
-    char b[512];
-    snprintf(b, sizeof(b), "Bootloader: %s\nBoot reason: %s\nBCB request: %s\nBoot hint: %s",
-             analyze_res.unlocked == 1 ? "unlocked" : analyze_res.unlocked == 0 ? "locked" : "unknown",
-             analyze_res.boot_reason[0] ? analyze_res.boot_reason : "unknown",
-             analyze_res.bcb_request[0] ? analyze_res.bcb_request : "unavailable",
-             analyze_res.boot_hint[0] ? analyze_res.boot_hint : "unknown");
-    analyze_text(col, b, &inter_13, TEXT_2);
-    analyze_text(col, "Kernel (uname -a):", &inter_13, TEXT_3);
-    analyze_text(col, analyze_res.uname_a[0] ? analyze_res.uname_a : "unavailable", &mono_16, TEXT_2);
 }
 
 static void analyze_poll_cb(lv_timer_t *) {
@@ -6588,14 +6903,9 @@ static void analyze_stop() {
     analyze_body = nullptr;
 }
 
-static void analyze_back_cb(lv_event_t *) { ui_goto(UI_ABOUT); }
-
-static void build_analyze() {
-    lv_obj_t *scr = screen();
-    topbar(scr, "Analyze Device", analyze_back_cb);
-    analyze_body = scroll_area(scr, BAR + 2);
-    lv_obj_set_style_pad_all(analyze_body, M, 0);
-    lv_obj_align(para(analyze_body, "Measuring flash partitions...", &inter_15, TEXT_2),
+static void analyze_start(lv_obj_t *body) {
+    analyze_body = body;
+    lv_obj_align(para(body, "Measuring flash partitions...", &inter_15, TEXT_2),
                  LV_ALIGN_TOP_MID, 0, 20);
     analyze_done = false;
 #ifdef GOLDFISH_NEXUS_TARGET
@@ -6605,6 +6915,53 @@ static void build_analyze() {
     analyze_work();
 #endif
     analyze_timer = lv_timer_create(analyze_poll_cb, 100, nullptr);
+}
+
+static void build_about() {
+    lv_obj_t *scr = screen();
+    topbar(scr, "About", about_back_cb);
+    /* The whole page scrolls: header (logo, version, battery), then the
+     * Analyze Device section at the end. */
+    lv_obj_t *area = lv_obj_create(scr);
+    lv_obj_remove_style_all(area);
+    lv_obj_set_size(area, W, H - M - (BAR + 2));
+    lv_obj_set_style_pad_hor(area, M, 0);
+    lv_obj_align(area, LV_ALIGN_TOP_MID, 0, BAR + 2);
+    lv_obj_set_scroll_dir(area, LV_DIR_VER);
+    lv_obj_set_style_pad_bottom(area, M, 0);
+    lv_obj_set_style_pad_right(area, 0, LV_PART_SCROLLBAR);
+    lv_obj_set_style_width(area, 3, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(area, TEXT_3, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(area, LV_OPA_COVER, LV_PART_SCROLLBAR);
+
+    lv_obj_t *col = lv_obj_create(area);
+    lv_obj_remove_style_all(col);
+    lv_obj_set_width(col, CW);
+    lv_obj_set_height(col, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(col, 10, 0);
+    lv_obj_align(col, LV_ALIGN_TOP_MID, 0, 0);
+
+    lv_obj_t *logo = lv_image_create(col);
+    lv_image_set_src(logo, &goldfish_logo);
+    text(col, "goldfish", &rethink_24, TEXT);
+    text(col, "Sign and forget.", &inter_15, TEXT_2);
+    char ver[64];
+    snprintf(ver, sizeof(ver), "Version %s", FW_VERSION);
+    text(col, ver, &mono_16, TEXT_3);
+    char batt[64];
+    if (battery_state_line(batt, sizeof(batt)))
+        text(col, batt, &inter_15, TEXT_3);
+
+    /* Analyze Device section (worker + render in analyze_start/render). */
+    lv_obj_t *sec = lv_obj_create(col);
+    lv_obj_remove_style_all(sec);
+    lv_obj_set_width(sec, CW);
+    lv_obj_set_height(sec, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(sec, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(sec, 10, 0);
+    analyze_start(sec);
     show(scr);
 }
 
@@ -6858,6 +7215,7 @@ void ui_goto(UiScreen s) {
     ask_close();
     ui_screensaver(false);
     if (sk_timer) { lv_timer_delete(sk_timer); sk_timer = nullptr; }
+    if (s != UI_SK_BUSY && sk_poll_timer) { lv_timer_delete(sk_poll_timer); sk_poll_timer = nullptr; }
     // A card session lives only inside its SeedKeeper result/list screens; a
     // new PIN screen or any normal screen closes and scrubs it.
     bool sk_keep = s == UI_SK_BUSY || s == UI_SK_LOAD_LIST || s == UI_SK_SECRETS ||
@@ -6885,10 +7243,11 @@ void ui_goto(UiScreen s) {
     if (s != UI_VERIFY_RESULT && verify_timer) { lv_timer_delete(verify_timer); verify_timer = nullptr; }
     if (s != UI_PAGE_READING && page_timer) { lv_timer_delete(page_timer); page_timer = nullptr; }
     if (s != UI_PSBT_SIGNED && anim_timer) { lv_timer_delete(anim_timer); anim_timer = nullptr; }
-    if (s != UI_ANALYZE) analyze_stop();
+    if (s != UI_ABOUT) analyze_stop();
+    if (s != UI_POWER_OFF) power_stop();
     bool neutral = s == UI_HOME_MENU || s == UI_POWER_OFF || s == UI_SK_PIN ||
                    s == UI_SETTINGS || s == UI_SETTINGS_BRIGHTNESS || s == UI_SETTINGS_SCREENSAVER ||
-                   s == UI_SETTINGS_SESSION || s == UI_ABOUT || s == UI_ANALYZE ||
+                   s == UI_SETTINGS_SESSION || s == UI_ABOUT ||
                    s == UI_SK_BUSY || s == UI_SK_ERROR || s == UI_SK_TEXT ||
                    s == UI_SK_LOAD_LIST || s == UI_SK_LABEL || s == UI_SK_HUB ||
                    s == UI_SK_SECRETS || s == UI_SK_SECRET;
@@ -6958,7 +7317,6 @@ void ui_goto(UiScreen s) {
         case UI_SETTINGS_SCREENSAVER: build_settings_saver(); break;
         case UI_SETTINGS_SESSION: build_settings_session(); break;
         case UI_ABOUT: build_about(); break;
-        case UI_ANALYZE: build_analyze(); break;
     }
     apply_backlight();
     loading_hide();   // after the build: Seed ready's PBKDF2 would otherwise count as the cover's fade time

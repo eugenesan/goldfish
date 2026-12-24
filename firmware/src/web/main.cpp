@@ -118,6 +118,12 @@ void platform_camera_long_exposure(bool) {}
 void platform_camera_trigger() {}
 void platform_camera_zoom(bool) {}
 void platform_camera_rotate() { turned = !turned; frame_stale = true; }
+bool platform_battery_state(int *percent, bool *charging) {
+    if (percent) *percent = -1;
+    if (charging) *charging = false;
+    return false;
+}
+bool platform_charger_connected() { return false; }
 bool platform_camera_still_average() { return false; }
 
 // The board reboots into its USB drive to take new firmware; here, start over.

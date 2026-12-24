@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 // Shared UI and app logic. Runs on the board and in the desktop simulator;
 // nothing in src/app may touch hardware directly.
@@ -110,9 +111,19 @@ enum UiScreen {
     UI_SK_HUB,           // SeedKeeper maintenance hub
     UI_SK_SECRETS,       // hub: card secret list
     UI_SK_SECRET,        // hub: one secret's properties + Delete
+    UI_SETTINGS,         // hamburger settings: brightness, screensaver, session timeout
+    UI_SETTINGS_BRIGHTNESS,
+    UI_SETTINGS_SCREENSAVER,
+    UI_SETTINGS_SESSION,
+    UI_ABOUT,            // hamburger About: version + Analyze Device
+    UI_ANALYZE,          // Analyze Device (partition hashes + words)
 };
 
-void ui_build();               // shows the home screen
+void ui_build();
+#ifdef GOLDFISH_NEXUS_TARGET
+void ui_dev_scan_stats(char *out, size_t n);
+void ui_dev_set_preview_ms(unsigned ms);
+#endif               // shows the home screen
 // Physical power button (Nexus main loop / simulator test hook): short press
 // <400 ms fast-forwards the screensaver idle counter to 0 (normal saver path
 // on Home/Wallet, no lock/wipe); long press >=400 ms opens the PowerOff page.
@@ -215,3 +226,6 @@ void ui_sk_hub_identify();
 void ui_sk_hub_list();
 void ui_sk_hub_info();
 void ui_sk_secret_open(int index);
+// Settings state is RAM-only (stateless signer); exposed for sim/test hooks.
+void ui_settings_set_session_timeout(unsigned seconds);
+unsigned ui_settings_session_timeout();

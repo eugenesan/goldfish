@@ -45,6 +45,18 @@ def test_power_button_short_fast_forwards_screensaver(dev):
     assert dev.cmd("saver") == ["0"]
 
 
+def test_screensaver_closes_camera_page(dev):
+    dev.tap("Scan")
+    assert dev.screen == "SCAN_SEED"
+    dev.wait(61000)                      # fake clock past the 60s saver idle
+    assert dev.screen == "HOME"          # camera page closed, not saver-over-camera
+    assert dev.cmd("saver") == ["1"]
+    dev.cmd("tap 120 160")               # tap wakes, nothing else
+    dev.wait(100)
+    assert dev.cmd("saver") == ["0"]
+    assert dev.screen == "HOME"
+
+
 def test_power_button_long_opens_power_off_and_cancel_returns(dev):
     dev.tap("Enter words")
     assert dev.screen == "ENTER_WORDS"

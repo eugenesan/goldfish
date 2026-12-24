@@ -28,6 +28,18 @@ int qrscan_finders();
 // that was read, else the first one seen. False if the frame held none.
 bool qrscan_outline(int xy[8]);
 void qrscan_free();
+#ifdef GOLDFISH_NEXUS_TARGET
+// Nexus native preview: present the latest sensor-orientation square
+// frame straight into the framebuffer preview rect (kern-style direct
+// blit, integrated with the LVGL flush so LVGL overlays stay visible).
+// rects are flat logical x,y,w,h overlay rects restored over the picture.
+// platform_camera_frame returns the raw square frame on this target; the
+// pointer stays valid until the next camera call / platform_camera_stop.
+void platform_camera_preview_active(bool active);
+void platform_camera_preview_overlays(const int *rects, int nrects);
+bool platform_camera_preview_present(const uint8_t *frame, int width,
+                                     int height);
+#endif
 
 // Platform hook: return the latest grayscale frame, or nullptr if none is ready.
 // Implemented in src/board (camera) and src/sim (image files).

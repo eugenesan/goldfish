@@ -20,6 +20,10 @@ bool qrscan_init(int width, int height) {
 }
 
 bool qrscan_frame(const uint8_t *gray, QrPayload *out) {
+    // static: quirc_data holds an 8.9KB payload, too big for the stack; the
+    // e2e memory-scrub test also looks up this symbol under qrscan_frame.
+    static struct quirc_code code;
+    static struct quirc_data data;
     if (!q) return false;
     int w, h;
     uint8_t *img = quirc_begin(q, &w, &h);
@@ -31,9 +35,6 @@ bool qrscan_frame(const uint8_t *gray, QrPayload *out) {
     int n = quirc_count(q);
     located = n > 0;
     for (int i = 0; i < n && !found; i++) {
-        // static: quirc_data holds an 8.9KB payload, too big for the RP2350 stack
-        static struct quirc_code code;
-        static struct quirc_data data;
         quirc_extract(q, i, &code);
         bool read = quirc_decode(&code, &data) == QUIRC_SUCCESS && size_t(data.payload_len) <= sizeof(out->data);
         if (read || i == 0)   // the outline: the code read, else the first one seen
@@ -65,6 +66,7 @@ bool qrscan_outline(int xy[8]) {
 void qrscan_free() {
     if (q) quirc_destroy(q);
     q = nullptr;
+    qw = qh = 0;
     finders = 0;
     located = false;
 }

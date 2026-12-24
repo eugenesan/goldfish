@@ -6,6 +6,7 @@
 #include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include <wally_core.h>
 #include <src/libs/qrcode/qrcodegen.h>
 #include "address_verify.h"
@@ -25,10 +26,16 @@
 #include "wallet.h"
 #include "seedkeeper_card.h"
 #include "word_reader.h"
+#include "device_verify.h"
 #include "src/libs/qrcode/qrcodegen.h"
 #include "src/stdlib/builtin/lv_tlsf.h"
 
 using namespace th;
+
+// Weak on the host simulator (which has no partition block devices); the
+// Nexus target links components/nexus5/device_verify.c.
+extern "C" int device_verify_measure(device_verify_result_t *out) __attribute__((weak));
+extern "C" void device_verify_words4(const uint8_t sha[32], char w1[32], char w2[32], char w3[32], char w4[32]) __attribute__((weak));
 
 static UiScreen current = UI_HOME;
 static bool fresh_backup;                // Seed loaded screen follows a checked backup
@@ -42,6 +49,10 @@ static UiScreen power_off_back = UI_HOME;
 // Wallet chip. Shown only while that fingerprint is the loaded one.
 static char loaded_child[11];
 static uint8_t loaded_child_fp[4];
+static int brightness = 50;
+// RAM-only settings (stateless: reset on boot/power off).
+static uint32_t saver_idle_ms = 60000;       // screensaver after 1 min; closes camera pages first
+static uint32_t session_timeout_ms = 300000; // auto power-off after 5 min inactivity
 
 // LVGL frees without wiping, so its pool keeps what screens held: a label's
 // copy of a word read from a written backup, the draw tasks that drew a
@@ -549,6 +560,12 @@ alignas(4) static uint8_t preview_buf[PREV_W * PREV_H];
 static_assert(sizeof(preview_buf) >= WR_LEND_BYTES, "the word reader's loan doesn't fit");
 static lv_image_dsc_t preview_dsc;
 static lv_obj_t *preview_img, *scan_msg, *scan_sub, *scan_bar;
+static uint32_t preview_last_ms;
+#ifdef GOLDFISH_NEXUS_TARGET
+static uint32_t preview_period_ms = 150;
+#else
+static uint32_t preview_period_ms = 100;
+#endif
 static lv_obj_t *scan_hints;   // what the wallet scanner takes, until a status
 // Scan seed: a shutter under the picture. A tap arms it: its ring fills while
 // the view holds still, then the picture is taken. A tip over the picture
@@ -596,10 +613,231 @@ static bool steady_have;
 static bool armed;
 static uint32_t armed_at, steady_since;
 
+#ifdef GOLDFISH_NEXUS_TARGET
+// Background QR decode worker (kern-style): the UI thread presents camera
+// frames straight to the framebuffer and queues a copy of the latest frame;
+// this thread runs quirc on it and hands decoded payloads back through a
+// small ring.  Preview/touch therefore stay responsive while a dense code
+// is being identified, exactly as in kern-nexus's scanner engine.
+static pthread_mutex_t scan_dec_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t scan_dec_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t scan_dec_thread;
+static bool scan_dec_running;
+static bool scan_dec_stop;
+static bool scan_dec_fallback;
+static uint8_t *scan_dec_buf[2];
+static size_t scan_dec_cap[2];
+static int scan_dec_w[2], scan_dec_h[2];
+static bool scan_dec_ready[2];
+static int scan_dec_pending;
+static QrPayload scan_payload_queue[4];
+static int scan_payload_head, scan_payload_count;
+static int scan_finders_latest;
+static int scan_outline_latest[8];
+static bool scan_outline_have;
+static unsigned long scan_dec_tries, scan_dec_ok, scan_dec_total_ms, scan_dec_max_ms;
+// LVGL overlay rects (logical x,y,w,h) restored over the native preview.
+static int scan_overlay_rects[16][4];
+static int scan_overlay_count;
+
+static void scan_overlay_add(int x, int y, int w, int h) {
+    if (scan_overlay_count >= 16) return;
+    scan_overlay_rects[scan_overlay_count][0] = x;
+    scan_overlay_rects[scan_overlay_count][1] = y;
+    scan_overlay_rects[scan_overlay_count][2] = w;
+    scan_overlay_rects[scan_overlay_count][3] = h;
+    scan_overlay_count++;
+}
+
+static void *scan_worker_fn(void *) {
+    int my_w = 0, my_h = 0;
+    for (;;) {
+        int idx = -1, w = 0, h = 0;
+        uint8_t *buf = nullptr;
+        pthread_mutex_lock(&scan_dec_mtx);
+        while (!scan_dec_stop && !scan_dec_ready[0] && !scan_dec_ready[1])
+            pthread_cond_wait(&scan_dec_cond, &scan_dec_mtx);
+        if (scan_dec_stop) {
+            pthread_mutex_unlock(&scan_dec_mtx);
+            break;
+        }
+        idx = scan_dec_ready[scan_dec_pending] ? scan_dec_pending : 1 - scan_dec_pending;
+        scan_dec_ready[idx] = false;
+        scan_dec_pending = 1 - idx;
+        w = scan_dec_w[idx];
+        h = scan_dec_h[idx];
+        buf = scan_dec_buf[idx];
+        pthread_mutex_unlock(&scan_dec_mtx);
+        if (!buf || w <= 0 || h <= 0)
+            continue;
+        if (w != my_w || h != my_h) {
+            qrscan_free();
+            if (!qrscan_init(w, h)) {
+                pthread_mutex_lock(&scan_dec_mtx);
+                scan_finders_latest = 0;
+                scan_outline_have = false;
+                pthread_mutex_unlock(&scan_dec_mtx);
+                continue;
+            }
+            my_w = w;
+            my_h = h;
+        }
+        QrPayload payload;
+        memset(&payload, 0, sizeof(payload));
+        uint32_t t = lv_tick_get();
+        bool found = qrscan_frame(buf, &payload);
+        uint32_t ms = lv_tick_elaps(t);
+        int finders = qrscan_finders();
+        int outline_xy[8];
+        bool have_outline = qrscan_outline(outline_xy);
+        pthread_mutex_lock(&scan_dec_mtx);
+        scan_finders_latest = finders;
+        scan_outline_have = have_outline;
+        if (have_outline) memcpy(scan_outline_latest, outline_xy, sizeof(outline_xy));
+        scan_dec_tries++;
+        scan_dec_total_ms += ms;
+        if (ms > scan_dec_max_ms) scan_dec_max_ms = ms;
+        if (found) {
+            scan_dec_ok++;
+            if (scan_payload_count == 4) {   // drop oldest: UI polls every tick
+                memset(&scan_payload_queue[scan_payload_head], 0, sizeof(QrPayload));
+                scan_payload_head = (scan_payload_head + 1) % 4;
+                scan_payload_count--;
+            }
+            int tail = (scan_payload_head + scan_payload_count) % 4;
+            scan_payload_queue[tail] = payload;
+            scan_payload_count++;
+            memset(&payload, 0, sizeof(payload));
+        }
+        pthread_mutex_unlock(&scan_dec_mtx);
+        if (found)
+            memset(&payload, 0, sizeof(payload));
+    }
+    return nullptr;
+}
+
+static bool scan_worker_start(int w, int h) {
+    if (scan_dec_running)
+        return true;
+    if (scan_dec_fallback)
+        return false;
+    size_t need = size_t(w) * size_t(h);
+    const size_t min_cap = size_t(1080) * 1280;
+    if (need < min_cap)
+        need = min_cap;
+    for (int i = 0; i < 2; i++) {
+        if (scan_dec_cap[i] < need) {
+            if (scan_dec_buf[i]) {
+                volatile uint8_t *v = scan_dec_buf[i];
+                for (size_t k = 0; k < scan_dec_cap[i]; k++) v[k] = 0;
+                free(scan_dec_buf[i]);
+                scan_dec_buf[i] = nullptr;
+                scan_dec_cap[i] = 0;
+            }
+            scan_dec_buf[i] = (uint8_t *)malloc(need);
+            if (!scan_dec_buf[i]) {
+                scan_dec_fallback = true;
+                return false;
+            }
+            scan_dec_cap[i] = need;
+        }
+    }
+    pthread_mutex_lock(&scan_dec_mtx);
+    scan_dec_stop = false;
+    scan_dec_ready[0] = scan_dec_ready[1] = false;
+    scan_payload_head = scan_payload_count = 0;
+    scan_finders_latest = 0;
+    scan_outline_have = false;
+    scan_dec_tries = scan_dec_ok = scan_dec_total_ms = scan_dec_max_ms = 0;
+    pthread_mutex_unlock(&scan_dec_mtx);
+    if (pthread_create(&scan_dec_thread, nullptr, scan_worker_fn, nullptr) != 0) {
+        scan_dec_fallback = true;
+        return false;
+    }
+    scan_dec_running = true;
+    return true;
+}
+
+static void scan_worker_stop() {
+    scan_dec_fallback = false;
+    if (!scan_dec_running)
+        return;
+    pthread_mutex_lock(&scan_dec_mtx);
+    scan_dec_stop = true;
+    pthread_cond_broadcast(&scan_dec_cond);
+    pthread_mutex_unlock(&scan_dec_mtx);
+    pthread_join(scan_dec_thread, nullptr);
+    scan_dec_running = false;
+    pthread_mutex_lock(&scan_dec_mtx);
+    for (int i = 0; i < 2; i++) {
+        if (scan_dec_buf[i]) {
+            volatile uint8_t *v = scan_dec_buf[i];
+            for (size_t k = 0; k < scan_dec_cap[i]; k++) v[k] = 0;
+            free(scan_dec_buf[i]);
+            scan_dec_buf[i] = nullptr;
+            scan_dec_cap[i] = 0;
+        }
+        scan_dec_ready[i] = false;
+    }
+    for (int i = 0; i < 4; i++)
+        memset(&scan_payload_queue[i], 0, sizeof(QrPayload));
+    scan_payload_head = scan_payload_count = 0;
+    scan_outline_have = false;
+    pthread_mutex_unlock(&scan_dec_mtx);
+}
+
+static void scan_worker_queue(const uint8_t *frame, int w, int h) {
+    if (!scan_dec_running || !frame || w <= 0 || h <= 0)
+        return;
+    pthread_mutex_lock(&scan_dec_mtx);
+    int idx = scan_dec_pending;
+    size_t n = size_t(w) * size_t(h);
+    if (scan_dec_buf[idx] && scan_dec_cap[idx] >= n) {
+        memcpy(scan_dec_buf[idx], frame, n);
+        scan_dec_w[idx] = w;
+        scan_dec_h[idx] = h;
+        scan_dec_ready[idx] = true;
+        pthread_cond_signal(&scan_dec_cond);
+    }
+    pthread_mutex_unlock(&scan_dec_mtx);
+}
+
+static bool scan_poll_payload(QrPayload *out) {
+    pthread_mutex_lock(&scan_dec_mtx);
+    if (!scan_payload_count) {
+        pthread_mutex_unlock(&scan_dec_mtx);
+        return false;
+    }
+    *out = scan_payload_queue[scan_payload_head];
+    memset(&scan_payload_queue[scan_payload_head], 0, sizeof(QrPayload));
+    scan_payload_head = (scan_payload_head + 1) % 4;
+    scan_payload_count--;
+    pthread_mutex_unlock(&scan_dec_mtx);
+    return true;
+}
+
+static int scan_finders_now() {
+    if (scan_dec_running) {
+        pthread_mutex_lock(&scan_dec_mtx);
+        int f = scan_finders_latest;
+        pthread_mutex_unlock(&scan_dec_mtx);
+        return f;
+    }
+    return qrscan_finders();
+}
+#else
+static int scan_finders_now() { return qrscan_finders(); }
+#endif
+
 // camera_off false: just the preview stops (reading a page takes more pictures)
 static void scan_stop(bool camera_off = true) {
     if (scan_timer) lv_timer_delete(scan_timer);
     scan_timer = nullptr;
+#ifdef GOLDFISH_NEXUS_TARGET
+    scan_worker_stop();
+    platform_camera_preview_active(false);
+    scan_overlay_count = 0;
+#endif
     platform_camera_zoom(false);   // Scan QR's; the next screen wants the whole view
     zoom_chip = nullptr;
     if (camera_off) platform_camera_stop();
@@ -838,7 +1076,7 @@ static void disarm() {
 void ui_shutter() {
     if (ui_current() != UI_SCAN_SEED || !scan_timer || cam_err) return;
     if (armed) { disarm(); return; }
-    if (qrscan_finders()) return;
+    if (scan_finders_now()) return;
     armed = true;
     armed_at = steady_since = lv_tick_get();
     shutter_show("Hold still");
@@ -850,11 +1088,11 @@ void ui_shutter() {
 static void view_watch() {
     bool moved = steady_step() > STEADY_DIFF;
     if (armed) {
-        if (qrscan_finders()) disarm();
+        if (scan_finders_now()) disarm();
         else if (moved) steady_since = lv_tick_get();
         return;
     }
-    if (!moved || qrscan_finders()) return;
+    if (!moved || scan_finders_now()) return;
     if (lv_obj_has_flag(shutter, LV_OBJ_FLAG_HIDDEN) || !lv_obj_has_flag(hold_tip, LV_OBJ_FLAG_HIDDEN)) shutter_show(nullptr);
 }
 
@@ -870,8 +1108,121 @@ static void armed_tick() {
 
 
 static void outline_show(bool read, int w, int h);
+static uint32_t scan_last_ms;
+#ifdef GOLDFISH_NEXUS_TARGET
+static void scan_handle_payload_target(QrPayload &p) {
+    if (scan_mode == SCAN_SEED) { steady_step(); handle_seed_payload(p); }
+    else if (scan_mode == SCAN_WALLET) handle_wallet_payload(p);
+    else handle_confirm_payload(p);
+    memset(&p, 0, sizeof(p));
+}
+
+static void scan_tick_target() {
+    QrPayload p;
+    if (scan_poll_payload(&p)) {
+        outline_show(true, qr_w, qr_h);
+        st_codes++;
+        qr_last_read = lv_tick_get();
+        scan_handle_payload_target(p);
+        return;
+    }
+    int w, h;
+    const uint8_t *frame = platform_camera_frame(&w, &h);
+    if (!frame) {
+        const char *err = platform_camera_error();
+        if (err && !cam_err) { scan_status("Camera error", err, RED); cam_err = true; }
+        if (armed) armed_tick();
+        return;
+    }
+    if (cam_err) { scan_status("Camera is back", "Show the QR again", TEXT); cam_err = false; }
+    /* Native preview straight into fb0 (kern-style); falls back to the
+     * LVGL preview image for non-square frames.  preview_buf is only a
+     * cheap point-sampled copy for steady detection on this target: the
+     * displayed picture is the full-resolution frame. */
+    bool native = platform_camera_preview_present(frame, w, h);
+    {
+        int xoff[PREV_W];
+        for (int x = 0; x < PREV_W; x++) xoff[x] = x * w / PREV_W;
+        for (int y = 0; y < PREV_H; y++) {
+            const uint8_t *row = frame + size_t(y * h / PREV_H) * w;
+            uint8_t *o = preview_buf + y * PREV_W;
+            for (int x = 0; x < PREV_W; x++) o[x] = row[xoff[x]];
+        }
+    }
+    (void)native;
+    lv_obj_invalidate(preview_img);   // triggers the flush that blits the native frame
+    st_frames++;
+
+    bool queued = false;
+    bool found = false;
+    uint32_t dt = 0;
+    if (scan_dec_running || scan_worker_start(w, h)) {
+        scan_worker_queue(frame, w, h);
+        queued = true;
+        qr_w = w;
+        qr_h = h;
+    } else {
+        if (w != qr_w || h != qr_h) {
+            if (!qrscan_init(w, h)) { scan_status("Camera error", "Restart the device", RED); return; }
+            qr_w = w; qr_h = h;
+        }
+        uint32_t t = lv_tick_get();
+        found = qrscan_frame(frame, &p);
+        dt = lv_tick_elaps(t);
+        st_codes += found;
+        int outline_xy[8];
+        bool have_outline = qrscan_outline(outline_xy);
+        pthread_mutex_lock(&scan_dec_mtx);
+        scan_dec_tries++;
+        scan_dec_ok += found ? 1 : 0;
+        scan_dec_total_ms += dt;
+        if (dt > scan_dec_max_ms) scan_dec_max_ms = dt;
+        scan_finders_latest = qrscan_finders();
+        scan_outline_have = have_outline;
+        if (have_outline) memcpy(scan_outline_latest, outline_xy, sizeof(outline_xy));
+        pthread_mutex_unlock(&scan_dec_mtx);
+        if (found) {
+            outline_show(true, w, h);
+            qr_last_read = lv_tick_get();
+            scan_handle_payload_target(p);
+            return;
+        }
+    }
+    outline_show(found, w, h);
+    if (scan_mode != SCAN_SEED) {
+        bool assist = !found && lv_tick_elaps(qr_last_read) >= ASSIST_MS;
+        if (assist != qr_assist) platform_camera_long_exposure(qr_assist = assist);
+    }
+    if (lv_tick_elaps(st_t0) >= 1000) {
+        uint32_t span = lv_tick_elaps(st_t0);
+        unsigned long tries = 0, total = 0, mx = 0;
+        pthread_mutex_lock(&scan_dec_mtx);
+        tries = scan_dec_tries;
+        total = scan_dec_total_ms;
+        mx = scan_dec_max_ms;
+        pthread_mutex_unlock(&scan_dec_mtx);
+        unsigned long avg = tries ? total / tries : 0;
+        (void)queued;
+        lv_label_set_text_fmt(scan_stats, "%lu.%lu fps  %lu.%lu qr/s  %lu ms (%lu)",
+                              (unsigned long)(st_frames * 1000 / span), (unsigned long)(st_frames * 10000 / span % 10),
+                              (unsigned long)(st_codes * 1000 / span), (unsigned long)(st_codes * 10000 / span % 10),
+                              avg, mx);
+        st_t0 = lv_tick_get();
+        st_frames = st_codes = 0;
+    }
+    if (scan_mode == SCAN_SEED) {
+        view_watch();
+        if (armed) armed_tick();
+    }
+}
+#endif
+
 static void scan_tick(lv_timer_t *) {
     if (ask_scrim) return;   // a question over the scanner: wait for the answer
+#ifdef GOLDFISH_NEXUS_TARGET
+    scan_tick_target();
+    return;
+#else
     int w, h;
     const uint8_t *frame = platform_camera_frame(&w, &h);
     if (!frame) {
@@ -885,10 +1236,34 @@ static void scan_tick(lv_timer_t *) {
         if (!qrscan_init(w, h)) { scan_status("Camera error", "Restart the device", RED); return; }
         qr_w = w; qr_h = h;
     }
-    for (int y = 0; y < PREV_H; y++)
-        for (int x = 0; x < PREV_W; x++)
-            preview_buf[y * PREV_W + x] = frame[(y * h / PREV_H) * w + (x * w / PREV_W)];
-    lv_obj_invalidate(preview_img);
+    // Area-average the camera frame into the 240x180 preview.  Point
+    // sampling a 1080-wide frame aliases the sensor's shot noise into
+    // single logical pixels (blown up 4.5x by the display), which read as
+    // heavy grain even though the full-res frame decodes and measures fine.
+    for (int y = 0; y < PREV_H; y++) {
+        int sy0 = (int)((long long)y * h / PREV_H);
+        int sy1 = (int)((long long)(y + 1) * h / PREV_H);
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        if (sy1 > h) sy1 = h;
+        for (int x = 0; x < PREV_W; x++) {
+            int sx0 = (int)((long long)x * w / PREV_W);
+            int sx1 = (int)((long long)(x + 1) * w / PREV_W);
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            if (sx1 > w) sx1 = w;
+            unsigned sum = 0;
+            int n = 0;
+            for (int sy = sy0; sy < sy1; sy++) {
+                const uint8_t *row = frame + (size_t)sy * w;
+                for (int sx = sx0; sx < sx1; sx++) sum += row[sx];
+                n += sx1 - sx0;
+            }
+            preview_buf[y * PREV_W + x] = (uint8_t)(sum / (unsigned)n);
+        }
+    }
+    if (lv_tick_elaps(preview_last_ms) >= preview_period_ms) {
+        preview_last_ms = lv_tick_get();
+        lv_obj_invalidate(preview_img);
+    }
 
     static QrPayload p;   // static: 3KB is a lot of stack on the RP2350
     uint32_t t = lv_tick_get();
@@ -924,7 +1299,26 @@ static void scan_tick(lv_timer_t *) {
     else if (scan_mode == SCAN_WALLET) handle_wallet_payload(p);
     else handle_confirm_payload(p);
     memset(&p, 0, sizeof(p));
+#endif
 }
+
+#ifdef GOLDFISH_NEXUS_TARGET
+void ui_dev_scan_stats(char *out, size_t n) {
+    unsigned long tries = 0, ok = 0, total = 0, mx = 0;
+    int finders = 0;
+    pthread_mutex_lock(&scan_dec_mtx);
+    tries = scan_dec_tries;
+    ok = scan_dec_ok;
+    total = scan_dec_total_ms;
+    mx = scan_dec_max_ms;
+    finders = scan_dec_running ? scan_finders_latest : qrscan_finders();
+    pthread_mutex_unlock(&scan_dec_mtx);
+    snprintf(out, n, "frames=%u codes=%u dec=%lu/%lu avg=%lu max=%lu finders=%d dims=%dx%d",
+             (unsigned)st_frames, (unsigned)st_codes, tries, ok,
+             (unsigned long)(tries ? total / tries : 0), mx, finders, qr_w, qr_h);
+}
+void ui_dev_set_preview_ms(unsigned ms) { preview_period_ms = ms; }
+#endif
 
 static void page_flow_wipe();
 static void page_tick(lv_timer_t *t);
@@ -969,9 +1363,21 @@ static void unread_clear() {
     if (scan_hints && lv_obj_has_flag(scan_stats, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(scan_hints, LV_OBJ_FLAG_HIDDEN);
 }
 
+static bool scan_outline_get(int xy[8]) {
+#ifdef GOLDFISH_NEXUS_TARGET
+    pthread_mutex_lock(&scan_dec_mtx);
+    bool have = scan_outline_have;
+    if (have) memcpy(xy, scan_outline_latest, sizeof(scan_outline_latest));
+    pthread_mutex_unlock(&scan_dec_mtx);
+    return have;
+#else
+    return qrscan_outline(xy);
+#endif
+}
+
 static void outline_show(bool read, int w, int h) {
     int xy[8];
-    if (!qrscan_outline(xy)) {
+    if (!scan_outline_get(xy)) {
         if (lv_tick_elaps(outline_seen) >= OUTLINE_HOLD_MS) {
             lv_obj_add_flag(outline, LV_OBJ_FLAG_HIDDEN);
             unread_have = false;
@@ -1017,6 +1423,10 @@ static void corners(lv_obj_t *parent, int cx, int cy, int cw, int ch) {
             int w = k ? T : L, hh = k ? L : T;
             lv_obj_set_size(a, w, hh);
             lv_obj_set_pos(a, sx < 0 ? x0 : x0 - w, sy < 0 ? y0 : y0 - hh);
+#ifdef GOLDFISH_NEXUS_TARGET
+            lv_obj_update_layout(a);
+            scan_overlay_add(lv_obj_get_x(a), lv_obj_get_y(a), w, hh);
+#endif
         }
     }
 }
@@ -1054,6 +1464,11 @@ void ui_scan_zoom() {
 
 static void build_scan(ScanMode mode) {
     scan_mode = mode;
+#ifdef GOLDFISH_NEXUS_TARGET
+    scan_overlay_count = 0;
+#endif
+    preview_last_ms = lv_tick_get() - 1000;
+    scan_last_ms = lv_tick_get() - 1000;
     cam_err = false;
     armed = false;
     bool seed = mode == SCAN_SEED;
@@ -1082,6 +1497,9 @@ static void build_scan(ScanMode mode) {
     lv_obj_add_event_cb(rot, [](lv_event_t *) { if (!page_timer) platform_camera_rotate(); }, LV_EVENT_CLICKED, nullptr);
     lv_obj_center(text(rot, ICON_ROTATE, &icons_17, TEXT_2));
     preview_image(scr);
+#ifdef GOLDFISH_NEXUS_TARGET
+    platform_camera_preview_active(true);
+#endif
     st_t0 = lv_tick_get();
     st_frames = st_codes = st_ms = st_max = 0;
     scan_stats = text(scr, "", &inter_13, TEXT_3, LV_TEXT_ALIGN_CENTER);
@@ -1105,6 +1523,11 @@ static void build_scan(ScanMode mode) {
         lv_obj_add_flag(zoom_chip, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_ext_click_area(zoom_chip, 10);
         lv_obj_add_event_cb(zoom_chip, [](lv_event_t *) { ui_scan_zoom(); }, LV_EVENT_CLICKED, nullptr);
+#ifdef GOLDFISH_NEXUS_TARGET
+        lv_obj_update_layout(zoom_chip);
+        scan_overlay_add(lv_obj_get_x(zoom_chip), lv_obj_get_y(zoom_chip),
+                         lv_obj_get_width(zoom_chip), lv_obj_get_height(zoom_chip));
+#endif
     }
     // a seed: a square as tall as the preview (a QR, or a written page, is still read anywhere in the picture)
     if (seed) corners(scr, W / 2, BAR + PREV_H / 2, PREV_H - 16, PREV_H - 16);
@@ -1175,7 +1598,11 @@ static void build_scan(ScanMode mode) {
         lv_obj_t *tip = text(hold_tip, "", &inter_17_semi, TEXT, LV_TEXT_ALIGN_CENTER);
         lv_obj_set_style_max_width(tip, CW, 0);   // tips are written to fit; this only keeps a slip on screen
         lv_obj_center(tip);
+#ifdef GOLDFISH_NEXUS_TARGET
+        lv_obj_align(hold_tip, LV_ALIGN_TOP_MID, 0, BAR + PREV_H + 6);   // below the native preview rect
+#else
         lv_obj_align(hold_tip, LV_ALIGN_TOP_MID, 0, BAR + PREV_H - 44);   // low, off the words a page fits between the corners
+#endif
         lv_obj_add_flag(hold_tip, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(scan_msg, LV_OBJ_FLAG_HIDDEN);   // until a status
         lv_obj_add_flag(scan_sub, LV_OBJ_FLAG_HIDDEN);
@@ -1195,9 +1622,16 @@ static void build_scan(ScanMode mode) {
     lv_obj_align(scan_bar, LV_ALIGN_BOTTOM_MID, 0, -14);
     lv_obj_add_flag(scan_bar, LV_OBJ_FLAG_HIDDEN);
 
+#ifdef GOLDFISH_NEXUS_TARGET
+    platform_camera_preview_overlays(&scan_overlay_rects[0][0], scan_overlay_count);
+#endif
     show(scr);
     // often: the camera has the next frame under way, the tick only collects it
+#ifdef GOLDFISH_NEXUS_TARGET
+    scan_timer = lv_timer_create(scan_tick, 10, nullptr);
+#else
     scan_timer = lv_timer_create(scan_tick, 30, nullptr);
+#endif
 }
 
 // ---------------------------------------------------------------- seed screens
@@ -1452,7 +1886,9 @@ static void build_passphrase() {
     lv_obj_t *bar = topbar(scr, landscape ? "" : "Passphrase", pass_back_cb);
     lv_obj_set_width(bar, scr_w());
     lv_obj_align(lv_obj_get_child(bar, 0), LV_ALIGN_LEFT_MID, 50, 2);   // the title: centred, it would run under the eye
+#ifndef GOLDFISH_NEXUS_TARGET
     menu_dots(bar);   // Turn screen
+#endif
     // An eye beside it: open while the passphrase is shown, crossed out while it is hidden.
     constexpr int FIELD_X = 50, TOGGLE_W = 36;   // FIELD_X: past the back arrow
     pass_toggle = lv_button_create(bar);
@@ -2503,7 +2939,9 @@ void ui_words_menu() {
     lv_obj_set_style_pad_row(c, 0, 0);
     lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
     lv_obj_align(c, LV_ALIGN_TOP_RIGHT, -6, BAR - 4);
-    // Turn screen (not on New seed): the whole row is the button.
+    // Turn screen (not on New seed): the whole row is the button.  The
+    // Nexus target keeps all screens upright (platform_landscape is a no-op).
+#ifndef GOLDFISH_NEXUS_TARGET
     if (!new_seed) {
         lv_obj_t *turn = lv_button_create(c);
         lv_obj_remove_style_all(turn);
@@ -2514,6 +2952,7 @@ void ui_words_menu() {
         lv_obj_add_event_cb(turn, words_menu_cb, LV_EVENT_CLICKED, nullptr);
         lv_obj_align(text(turn, "Turn screen", &inter_15, TEXT), LV_ALIGN_LEFT_MID, 6, 0);
     }
+#endif
     // A row with two choices, the one in use highlighted.
     auto pair = [&](const char *label, const char *a, const char *b, intptr_t va, intptr_t vb, bool second) {
         lv_obj_t *row = lv_obj_create(c);
@@ -2654,6 +3093,10 @@ bool ui_page_read() {
     // preview frozen until Words found: about a second, the user holding still.
     if (scan_timer) { lv_timer_delete(scan_timer); scan_timer = nullptr; }
     lv_obj_add_flag(outline, LV_OBJ_FLAG_HIDDEN);   // no more frames to take it away
+#ifdef GOLDFISH_NEXUS_TARGET
+    scan_worker_stop();
+    platform_camera_preview_active(false);
+#endif
     qrscan_free();   // the QR scanner's buffers: the sharp picture and the reader need the RAM
     qr_w = qr_h = 0;
     page_still = g; page_w = w; page_h = h;
@@ -4907,24 +5350,28 @@ static void build_home_menu() {
     lv_obj_t *scr = screen();
     topbar(scr, "Menu", to_home_cb);
     const int RH = 52, STEP = RH + 1;
-    lv_obj_t *c = card(scr, CW, 2 * STEP - 1);
+    lv_obj_t *c = card(scr, CW, 4 * STEP - 1);
     lv_obj_set_style_pad_all(c, 0, 0);
     lv_obj_set_style_clip_corner(c, true, 0);
     lv_obj_align(c, LV_ALIGN_TOP_MID, 0, BAR + 2);
-    lv_obj_t *r1 = list_row(c, ICON_CLOSE, "Power off", "Wipe and shut down", home_poweroff_cb, nullptr);
-    lv_obj_set_height(r1, RH);
-    lv_obj_align(r1, LV_ALIGN_TOP_MID, 0, 0);
-    divider(c, STEP - 1);
-    lv_obj_t *r2 = list_row(c, ICON_SHIELD, "SeedKeeper", "Card maintenance", home_seedkeeper_cb, nullptr);
-    lv_obj_set_height(r2, RH);
-    lv_obj_align(r2, LV_ALIGN_TOP_MID, 0, STEP);
-    lv_obj_align(para(scr, "Analyze device and settings are planned for later.", &inter_13, TEXT_3),
-                 LV_ALIGN_TOP_MID, 0, BAR + 2 + 2 * STEP + 14);
+    struct Row { const char *icon, *title, *sub; lv_event_cb_t cb; void *ud; };
+    const Row rows[] = {
+        {ICON_CLOSE, "Power off", "Wipe and shut down", home_poweroff_cb, nullptr},
+        {ICON_SHIELD, "SeedKeeper", "Card maintenance", home_seedkeeper_cb, nullptr},
+        {ICON_KEYBOARD, "Settings", "Brightness, timers", go_cb, GO(UI_SETTINGS)},
+        {ICON_FINGERPRINT, "About", "Version and Analyze Device", go_cb, GO(UI_ABOUT)},
+    };
+    for (int i = 0; i < 4; i++) {
+        if (i) divider(c, i * STEP - 1);
+        lv_obj_t *r = list_row(c, rows[i].icon, rows[i].title, rows[i].sub, rows[i].cb, rows[i].ud);
+        lv_obj_set_height(r, RH);
+        lv_obj_align(r, LV_ALIGN_TOP_MID, 0, i * STEP);
+    }
     show(scr);
 }
 
 static void power_off_cancel_cb(lv_event_t *) { ui_goto(power_off_back); }
-static void power_off_confirm_cb(lv_event_t *) {
+static void ui_wipe_and_power_off() {
     psbt_clear();
     multisig_clear();
     wallet_wipe();
@@ -4934,6 +5381,7 @@ static void power_off_confirm_cb(lv_event_t *) {
     platform_backlight(0);
     platform_power_off();
 }
+static void power_off_confirm_cb(lv_event_t *) { ui_wipe_and_power_off(); }
 static void build_power_off() {
     lv_obj_t *scr = screen();
     lv_obj_align(icon_badge(scr, ICON_CLOSE, RED, RED_DIM, 64), LV_ALIGN_TOP_MID, 0, 44);
@@ -5690,7 +6138,6 @@ constexpr int BRIGHT_MIN = 1;      // low enough that a webcam doesn't overexpos
 constexpr int BRIGHT_EDGE = 24;    // a drag must start this close to the top
 constexpr int BRIGHT_PULL = 32;    // and come down this far
 constexpr int BRIGHT_H = 92;
-static int brightness = 50;
 // The slider has no padding to keep its knob inside the track: padding would
 // also start the fill 14px in, a notch at the track's left end. Instead its
 // value stops half a knob short of each end; the setting maps to that stretch.
@@ -5847,10 +6294,323 @@ static void pull_cb(lv_event_t *e) {
     pull_timer = lv_timer_create(pull_tick, 15, in);
 }
 
+// ---------------------------------------------------------------- settings / about / analyze
+
+static void fmt_timeout(uint32_t ms, char *buf, size_t cap) {
+    unsigned sec = ms / 1000;
+    if (!sec) snprintf(buf, cap, "Off");
+    else if (sec % 60 == 0) snprintf(buf, cap, "%u min", sec / 60);
+    else snprintf(buf, cap, "%u sec", sec);
+}
+
+static const uint16_t saver_choices[] = {0, 60, 120, 180, 240, 300};
+static const uint16_t session_choices[] = {0, 120, 180, 240, 300, 360, 420, 480, 540, 600};
+
+static void settings_back_cb(lv_event_t *) { ui_goto(UI_HOME_MENU); }
+static void settings_sub_back_cb(lv_event_t *) { ui_goto(UI_SETTINGS); }
+static void settings_brightness_cb(lv_event_t *);
+static void settings_saver_cb(lv_event_t *);
+static void settings_session_cb(lv_event_t *);
+
+static void build_settings() {
+    lv_obj_t *scr = screen();
+    topbar(scr, "Settings", settings_back_cb);
+    char b1[16], b2[16], b3[16];
+    snprintf(b1, sizeof(b1), "%d%%", brightness);
+    fmt_timeout(saver_idle_ms, b2, sizeof(b2));
+    fmt_timeout(session_timeout_ms, b3, sizeof(b3));
+    const int RH = 56, STEP = RH + 1;
+    lv_obj_t *c = card(scr, CW, 3 * STEP - 1);
+    lv_obj_set_style_pad_all(c, 0, 0);
+    lv_obj_set_style_clip_corner(c, true, 0);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, BAR + 2);
+    struct Row { const char *title, *sub; lv_event_cb_t cb; };
+    const Row rows[] = {
+        {"Screen brightness", b1, settings_brightness_cb},
+        {"Screensaver", b2, settings_saver_cb},
+        {"Session timeout", b3, settings_session_cb},
+    };
+    for (int i = 0; i < 3; i++) {
+        if (i) divider(c, i * STEP - 1);
+        lv_obj_t *r = list_row(c, nullptr, rows[i].title, rows[i].sub, rows[i].cb, nullptr);
+        lv_obj_set_height(r, RH);
+        lv_obj_align(r, LV_ALIGN_TOP_MID, 0, i * STEP);
+    }
+    lv_obj_align(para(scr, "Settings live in RAM only and reset when the seed is forgotten or the phone powers off.",
+                      &inter_13, TEXT_3), LV_ALIGN_TOP_MID, 0, BAR + 2 + 3 * STEP + 10);
+    show(scr);
+}
+
+static lv_obj_t *set_bright_lbl;
+static void brightness_slider_cb(lv_event_t *e) {
+    int v = (int)lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    if (v < BRIGHT_MIN) v = BRIGHT_MIN;
+    brightness = v;
+    char b[16];
+    snprintf(b, sizeof(b), "%d%%", brightness);
+    lv_label_set_text(set_bright_lbl, b);
+    apply_backlight();
+}
+static void build_settings_brightness() {
+    lv_obj_t *scr = screen();
+    topbar(scr, "Brightness", settings_sub_back_cb);
+    set_bright_lbl = text(scr, "", &rethink_32, TEXT);
+    lv_obj_align(set_bright_lbl, LV_ALIGN_TOP_MID, 0, BAR + 30);
+    char b[16];
+    snprintf(b, sizeof(b), "%d%%", brightness);
+    lv_label_set_text(set_bright_lbl, b);
+    lv_obj_t *sl = lv_slider_create(scr);
+    lv_obj_set_width(sl, CW);
+    lv_obj_align(sl, LV_ALIGN_TOP_MID, 0, BAR + 96);
+    lv_slider_set_range(sl, BRIGHT_MIN, 100);
+    lv_slider_set_value(sl, brightness, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(sl, SURFACE_2, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sl, TEXT, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(sl, ACCENT, LV_PART_KNOB);
+    lv_obj_add_event_cb(sl, brightness_slider_cb, LV_EVENT_VALUE_CHANGED, nullptr);
+    lv_obj_align(para(scr, "Drag to set the panel brightness. The default is 50%.",
+                      &inter_13, TEXT_3), LV_ALIGN_TOP_MID, 0, BAR + 126);
+    show(scr);
+}
+static void settings_brightness_cb(lv_event_t *) { ui_goto(UI_SETTINGS_BRIGHTNESS); }
+
+static void saver_option_cb(lv_event_t *e) {
+    uint16_t sec = (uint16_t)(intptr_t)lv_event_get_user_data(e);
+    saver_idle_ms = (uint32_t)sec * 1000;
+    if (!saver_idle_ms && ui_screensaver_active()) ui_screensaver(false);
+    lv_display_trigger_activity(nullptr);
+    ui_goto(UI_SETTINGS);
+}
+static void session_option_cb(lv_event_t *e) {
+    uint16_t sec = (uint16_t)(intptr_t)lv_event_get_user_data(e);
+    session_timeout_ms = (uint32_t)sec * 1000;
+    lv_display_trigger_activity(nullptr);
+    ui_goto(UI_SETTINGS);
+}
+
+static void build_settings_saver() {
+    lv_obj_t *scr = screen();
+    topbar(scr, "Screensaver", settings_sub_back_cb);
+    lv_obj_t *list = scroll_area(scr, BAR + 2);
+    lv_obj_set_style_pad_bottom(list, M, 0);
+    uint32_t cur = saver_idle_ms / 1000;
+    uint32_t sess = session_timeout_ms / 1000;
+    uint16_t vals[6];
+    int n = 0;
+    for (size_t i = 0; i < sizeof(saver_choices) / sizeof(*saver_choices); i++) {
+        uint16_t v = saver_choices[i];
+        bool valid = v == 0 || sess == 0 || (uint32_t)v + 60 <= sess;
+        if (valid || v == cur) vals[n++] = v;
+    }
+    const int RH = 48, STEP = RH + 1;
+    lv_obj_t *c = card(list, CW, n * STEP - 1);
+    lv_obj_set_style_pad_all(c, 0, 0);
+    lv_obj_set_style_clip_corner(c, true, 0);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, 0);
+    for (int i = 0; i < n; i++) {
+        if (i) divider(c, i * STEP - 1);
+        char t[16];
+        fmt_timeout(vals[i] * 1000u, t, sizeof(t));
+        lv_obj_t *r = list_row(c, nullptr, t, vals[i] == cur ? "In use" : nullptr,
+                               saver_option_cb, (void *)(intptr_t)vals[i]);
+        lv_obj_set_height(r, RH);
+        lv_obj_align(r, LV_ALIGN_TOP_MID, 0, i * STEP);
+    }
+    show(scr);
+}
+static void settings_saver_cb(lv_event_t *) { ui_goto(UI_SETTINGS_SCREENSAVER); }
+
+static void build_settings_session() {
+    lv_obj_t *scr = screen();
+    topbar(scr, "Session timeout", settings_sub_back_cb);
+    lv_obj_t *list = scroll_area(scr, BAR + 2);
+    lv_obj_set_style_pad_bottom(list, M, 0);
+    uint32_t cur = session_timeout_ms / 1000;
+    uint32_t saver = saver_idle_ms / 1000;
+    uint16_t vals[10];
+    int n = 0;
+    for (size_t i = 0; i < sizeof(session_choices) / sizeof(*session_choices); i++) {
+        uint16_t v = session_choices[i];
+        bool valid = v == 0 || saver == 0 || v >= saver + 60;
+        if (valid || v == cur) vals[n++] = v;
+    }
+    const int RH = 48, STEP = RH + 1;
+    lv_obj_t *c = card(list, CW, n * STEP - 1);
+    lv_obj_set_style_pad_all(c, 0, 0);
+    lv_obj_set_style_clip_corner(c, true, 0);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, 0);
+    for (int i = 0; i < n; i++) {
+        if (i) divider(c, i * STEP - 1);
+        char t[16];
+        fmt_timeout(vals[i] * 1000u, t, sizeof(t));
+        lv_obj_t *r = list_row(c, nullptr, t, vals[i] == cur ? "In use" : nullptr,
+                               session_option_cb, (void *)(intptr_t)vals[i]);
+        lv_obj_set_height(r, RH);
+        lv_obj_align(r, LV_ALIGN_TOP_MID, 0, i * STEP);
+    }
+    show(scr);
+}
+static void settings_session_cb(lv_event_t *) { ui_goto(UI_SETTINGS_SESSION); }
+
+void ui_settings_set_session_timeout(unsigned seconds) {
+    session_timeout_ms = (uint32_t)seconds * 1000u;
+    lv_display_trigger_activity(nullptr);
+}
+unsigned ui_settings_session_timeout() { return session_timeout_ms / 1000u; }
+
+// --- About / Analyze Device ---
+static void about_back_cb(lv_event_t *) { ui_goto(UI_HOME_MENU); }
+static void about_analyze_cb(lv_event_t *) { ui_goto(UI_ANALYZE); }
+
+static void build_about() {
+    lv_obj_t *scr = screen();
+    topbar(scr, "About", about_back_cb);
+    lv_obj_t *logo = lv_image_create(scr);
+    lv_image_set_src(logo, &goldfish_logo);
+    lv_obj_align(logo, LV_ALIGN_TOP_MID, 0, BAR + 8);
+    lv_obj_align(text(scr, "goldfish", &rethink_24, TEXT), LV_ALIGN_TOP_MID, 0, BAR + 62);
+    lv_obj_align(para(scr, "Sign and forget.", &inter_15, TEXT_2), LV_ALIGN_TOP_MID, 0, BAR + 96);
+    char ver[64];
+    snprintf(ver, sizeof(ver), "Version %s", FW_VERSION);
+    lv_obj_align(text(scr, ver, &mono_16, TEXT_3), LV_ALIGN_TOP_MID, 0, BAR + 124);
+    lv_obj_align(para(scr, "Stateless signer for the LG Nexus 5. Linux 7.3 LTS (supported through 2028).",
+                      &inter_13, TEXT_3), LV_ALIGN_TOP_MID, 0, BAR + 150);
+    lv_obj_t *b = btn_primary(scr, "Analyze Device", about_analyze_cb, nullptr);
+    lv_obj_align(b, LV_ALIGN_BOTTOM_MID, 0, -M);
+    show(scr);
+}
+
+// Analyze Device worker (pthread on target; immediate weak fallback on host).
+static lv_obj_t *analyze_body;
+static lv_timer_t *analyze_timer;
+static volatile bool analyze_done;
+static device_verify_result_t analyze_res;
+#ifdef GOLDFISH_NEXUS_TARGET
+static pthread_t analyze_thread;
+static bool analyze_thread_started;
+#endif
+
+static void analyze_work() {
+    memset(&analyze_res, 0, sizeof(analyze_res));
+    if (device_verify_measure)
+        (void)device_verify_measure(&analyze_res);
+    analyze_done = true;
+}
+#ifdef GOLDFISH_NEXUS_TARGET
+static void *analyze_thread_fn(void *) {
+    analyze_work();
+    return nullptr;
+}
+#endif
+
+static void analyze_text(lv_obj_t *col, const char *s, const lv_font_t *f, lv_color_t c) {
+    if (!s || !s[0]) return;
+    lv_obj_t *l = text(col, s, f, c, LV_TEXT_ALIGN_LEFT);
+    lv_obj_set_width(l, CW - 8);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_LEFT, 0);
+}
+
+static void analyze_hash(lv_obj_t *col, const char *name, const uint8_t sha[32]) {
+    bool zero = true;
+    for (int i = 0; i < 32; i++) if (sha[i]) { zero = false; break; }
+    char words[160] = "";
+    if (!zero && device_verify_words4) {
+        char w1[32] = "", w2[32] = "", w3[32] = "", w4[32] = "";
+        device_verify_words4(sha, w1, w2, w3, w4);
+        snprintf(words, sizeof(words), "%s %s %s %s", w1, w2, w3, w4);
+    }
+    char head[192];
+    if (zero) snprintf(head, sizeof(head), "%s: unavailable", name);
+    else snprintf(head, sizeof(head), "%s:\n%s", name, words);
+    analyze_text(col, head, &inter_15, zero ? TEXT_3 : TEXT);
+    if (zero) return;
+    static const char HEX[] = "0123456789abcdef";
+    char hex[96];
+    size_t o = 0;
+    memcpy(hex + o, "sha256: ", 8); o += 8;
+    for (int b = 0; b < 32; b++) {
+        if (b && b % 4 == 0) hex[o++] = ' ';
+        hex[o++] = HEX[sha[b] >> 4];
+        hex[o++] = HEX[sha[b] & 15];
+    }
+    hex[o] = 0;
+    analyze_text(col, hex, &inter_13, TEXT_2);
+}
+
+static void analyze_render() {
+    lv_obj_clean(analyze_body);
+    lv_obj_t *col = lv_obj_create(analyze_body);
+    lv_obj_remove_style_all(col);
+    lv_obj_set_width(col, CW);
+    lv_obj_set_height(col, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(col, 10, 0);
+    lv_obj_set_style_pad_bottom(col, M, 0);
+    analyze_text(col, "Compare these words and hashes with the expected image manifest. "
+                      "On an unlocked bootloader a match proves nothing; boot from fastboot to check.",
+                 &inter_13, TEXT_3);
+    if (!analyze_res.ok)
+        analyze_text(col, "Measurement incomplete: some partitions could not be read.",
+                     &inter_15, RED);
+    analyze_hash(col, "Device fingerprint", analyze_res.global_sha);
+    analyze_hash(col, "Bootloader (aboot)", analyze_res.aboot_sha);
+    analyze_hash(col, "GPT (primary)", analyze_res.gpt_sha);
+    analyze_hash(col, "Recovery (logical)", analyze_res.recovery_logical_sha);
+    analyze_hash(col, "Boot (logical)", analyze_res.boot_logical_sha);
+    char b[512];
+    snprintf(b, sizeof(b), "Bootloader: %s\nBoot reason: %s\nBCB request: %s\nBoot hint: %s",
+             analyze_res.unlocked == 1 ? "unlocked" : analyze_res.unlocked == 0 ? "locked" : "unknown",
+             analyze_res.boot_reason[0] ? analyze_res.boot_reason : "unknown",
+             analyze_res.bcb_request[0] ? analyze_res.bcb_request : "unavailable",
+             analyze_res.boot_hint[0] ? analyze_res.boot_hint : "unknown");
+    analyze_text(col, b, &inter_13, TEXT_2);
+    analyze_text(col, "Kernel (uname -a):", &inter_13, TEXT_3);
+    analyze_text(col, analyze_res.uname_a[0] ? analyze_res.uname_a : "unavailable", &mono_16, TEXT_2);
+}
+
+static void analyze_poll_cb(lv_timer_t *) {
+    if (!analyze_done) return;
+    if (analyze_timer) { lv_timer_delete(analyze_timer); analyze_timer = nullptr; }
+#ifdef GOLDFISH_NEXUS_TARGET
+    if (analyze_thread_started) { pthread_join(analyze_thread, nullptr); analyze_thread_started = false; }
+#endif
+    analyze_render();
+}
+
+static void analyze_stop() {
+    if (analyze_timer) { lv_timer_delete(analyze_timer); analyze_timer = nullptr; }
+#ifdef GOLDFISH_NEXUS_TARGET
+    if (analyze_thread_started) { pthread_join(analyze_thread, nullptr); analyze_thread_started = false; }
+#endif
+    analyze_done = false;
+    analyze_body = nullptr;
+}
+
+static void analyze_back_cb(lv_event_t *) { ui_goto(UI_ABOUT); }
+
+static void build_analyze() {
+    lv_obj_t *scr = screen();
+    topbar(scr, "Analyze Device", analyze_back_cb);
+    analyze_body = scroll_area(scr, BAR + 2);
+    lv_obj_set_style_pad_all(analyze_body, M, 0);
+    lv_obj_align(para(analyze_body, "Measuring flash partitions...", &inter_15, TEXT_2),
+                 LV_ALIGN_TOP_MID, 0, 20);
+    analyze_done = false;
+#ifdef GOLDFISH_NEXUS_TARGET
+    analyze_thread_started = pthread_create(&analyze_thread, nullptr, analyze_thread_fn, nullptr) == 0;
+    if (!analyze_thread_started) analyze_work();
+#else
+    analyze_work();
+#endif
+    analyze_timer = lv_timer_create(analyze_poll_cb, 100, nullptr);
+    show(scr);
+}
+
 // ---------------------------------------------------------------- screensaver
 // A minute untouched on Home or Wallet: the goldfish swims about, with the
 // backlight at BRIGHT_SEEN (or the setting, if lower), which also hides the fingerprint. A tap brings the screen back and does nothing else.
-constexpr uint32_t SAVER_IDLE_MS = 60000;
 constexpr int FISH_W = 84, FISH_H = 48, N_BUBBLES = 8;
 // Where the fish swims (its top-left corner); bubbles go up off the screen.
 constexpr int X_MIN = 8, X_MAX = W - FISH_W - 8, Y_MIN = 40, Y_MAX = H - FISH_H - 60;
@@ -6031,13 +6791,50 @@ void ui_screensaver(bool open) {
     next_thought = saver_t0 + 2000;
     thought_i = 0;
     saver_tick(nullptr);
+#ifdef GOLDFISH_NEXUS_TARGET
+    saver_timer = lv_timer_create(saver_tick, 60, nullptr);   // ~17 fps: halves idle redraw cost
+#else
     saver_timer = lv_timer_create(saver_tick, 30, nullptr);
+#endif
     apply_backlight();
 }
 
+static bool scan_camera_page() {
+    return current == UI_SCAN_SEED || current == UI_SCAN || current == UI_BACKUP_SCAN ||
+           current == UI_PAGE_READING;
+}
+
+// Screensaver time on a camera page: close the camera page at once (this
+// also stops camd / lets it quiesce promptly), then engage the screensaver
+// on Home/Wallet destinations.  This bounds total camera power instead of
+// streaming until the 5-minute session timeout.
+static void close_camera_for_saver() {
+    if ((current == UI_SCAN_SEED || current == UI_PAGE_READING) && page_timer) {
+        page_flow_wipe();
+        ui_goto(UI_HOME);
+    } else if (current == UI_SCAN_SEED || current == UI_SCAN || current == UI_BACKUP_SCAN) {
+        scan_back_cb(nullptr);
+    } else {
+        return;
+    }
+    if (current == UI_HOME || current == UI_WALLET)
+        ui_screensaver(true);
+}
+
 static void idle_tick(lv_timer_t *) {
-    if (saver || bright_scrim || (current != UI_HOME && current != UI_WALLET)) return;
-    if (lv_display_get_inactive_time(nullptr) >= SAVER_IDLE_MS) ui_screensaver(true);
+    uint32_t inactive = lv_display_get_inactive_time(nullptr);
+    if (session_timeout_ms && inactive >= session_timeout_ms) {
+        ui_wipe_and_power_off();
+        return;
+    }
+    if (saver || bright_scrim) return;
+    if (saver_idle_ms && inactive >= saver_idle_ms) {
+        if (scan_camera_page()) {
+            close_camera_for_saver();
+            return;
+        }
+        if (current == UI_HOME || current == UI_WALLET) ui_screensaver(true);
+    }
 }
 
 // Physical power button (Nexus main loop / simulator tests):
@@ -6045,10 +6842,13 @@ static void idle_tick(lv_timer_t *) {
 // Home/Wallet (the normal saver path engages; a tap still wakes); long press
 // >=400 ms opens the PowerOff page from anywhere.  No lock/wipe on short press.
 void ui_power_button_short() {
-    if (saver) { ui_screensaver(false); return; }
+    if (saver) { lv_display_trigger_activity(nullptr); ui_screensaver(false); return; }
+    if (scan_camera_page()) { close_camera_for_saver(); return; }
+    lv_display_trigger_activity(nullptr);
     if (current == UI_HOME || current == UI_WALLET) ui_screensaver(true);
 }
 void ui_power_button_long() {
+    lv_display_trigger_activity(nullptr);
     if (current == UI_POWER_OFF) return;
     power_off_back = current;
     ui_goto(UI_POWER_OFF);
@@ -6085,7 +6885,10 @@ void ui_goto(UiScreen s) {
     if (s != UI_VERIFY_RESULT && verify_timer) { lv_timer_delete(verify_timer); verify_timer = nullptr; }
     if (s != UI_PAGE_READING && page_timer) { lv_timer_delete(page_timer); page_timer = nullptr; }
     if (s != UI_PSBT_SIGNED && anim_timer) { lv_timer_delete(anim_timer); anim_timer = nullptr; }
+    if (s != UI_ANALYZE) analyze_stop();
     bool neutral = s == UI_HOME_MENU || s == UI_POWER_OFF || s == UI_SK_PIN ||
+                   s == UI_SETTINGS || s == UI_SETTINGS_BRIGHTNESS || s == UI_SETTINGS_SCREENSAVER ||
+                   s == UI_SETTINGS_SESSION || s == UI_ABOUT || s == UI_ANALYZE ||
                    s == UI_SK_BUSY || s == UI_SK_ERROR || s == UI_SK_TEXT ||
                    s == UI_SK_LOAD_LIST || s == UI_SK_LABEL || s == UI_SK_HUB ||
                    s == UI_SK_SECRETS || s == UI_SK_SECRET;
@@ -6150,6 +6953,12 @@ void ui_goto(UiScreen s) {
         case UI_SK_HUB: build_sk_hub(); break;
         case UI_SK_SECRETS: build_sk_secrets(); break;
         case UI_SK_SECRET: build_sk_secret(); break;
+        case UI_SETTINGS: build_settings(); break;
+        case UI_SETTINGS_BRIGHTNESS: build_settings_brightness(); break;
+        case UI_SETTINGS_SCREENSAVER: build_settings_saver(); break;
+        case UI_SETTINGS_SESSION: build_settings_session(); break;
+        case UI_ABOUT: build_about(); break;
+        case UI_ANALYZE: build_analyze(); break;
     }
     apply_backlight();
     loading_hide();   // after the build: Seed ready's PBKDF2 would otherwise count as the cover's fade time

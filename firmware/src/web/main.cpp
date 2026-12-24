@@ -115,6 +115,7 @@ void platform_camera_stop() {
 void platform_backlight(int) {}   // the canvas has no backlight
 
 void platform_camera_long_exposure(bool) {}
+void platform_camera_trigger() {}
 void platform_camera_zoom(bool) {}
 void platform_camera_rotate() { turned = !turned; frame_stale = true; }
 bool platform_camera_still_average() { return false; }

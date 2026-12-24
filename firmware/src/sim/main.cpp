@@ -264,6 +264,7 @@ void platform_camera_still_free() {
 }
 
 void platform_camera_long_exposure(bool) {}
+void platform_camera_trigger() {}
 void platform_camera_zoom(bool) {}
 void platform_camera_rotate() {}
 // SIM_DIM: act as the board does in dim light, to test the app's path for it

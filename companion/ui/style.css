@@ -333,6 +333,8 @@ button.copy { margin-top: 16px; }
    so it stays in reach however long the content is. */
 main { --pad-y: 16px; }
 main > section { display: flex; flex-direction: column; min-height: calc(100vh - 2 * var(--pad-y)); }
+/* a dialog shorter than its content scrolls; nothing in it gets squashed to fit */
+main > section > * { flex-shrink: 0; }
 /* the wallet has no pinned action: its height is its content, so no scroll */
 main > #v-wallet { min-height: 0; }
 .fill { flex: 1; display: flex; flex-direction: column; }
@@ -676,7 +678,6 @@ button.link.danger { color: var(--red); padding: 4px 0; font-size: 14px; justify
 .tx-parts .amt { font-size: 14px; white-space: nowrap; }
 #tx-bump svg { width: 16px; height: 16px; margin-right: 6px; vertical-align: -3px; }
 #txs .what > .note-title { align-self: flex-start; max-width: 100%; }
-#v-tx > * { flex-shrink: 0; }
 #txs { overflow: hidden; }
 
 /* the transaction as a flow, and the matching dots in From / To */

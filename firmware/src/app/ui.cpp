@@ -5470,7 +5470,7 @@ static bool power_vbus;
 static int power_measure_rc = -1;
 static int power_poll_ticks;
 static uint8_t power_global_sha[32];
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
 static pthread_t power_thread;
 static bool power_thread_started;
 #endif
@@ -5508,7 +5508,7 @@ static void power_batt_timer_cb(lv_timer_t *t) { power_batt_update((lv_obj_t *)l
 
 static void power_stop() {
     if (power_poll) { lv_timer_delete(power_poll); power_poll = nullptr; }
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
     if (power_thread_started) {
         pthread_join(power_thread, nullptr);
         power_thread_started = false;
@@ -5519,7 +5519,7 @@ static void power_stop() {
     power_warn_label = nullptr;
 }
 
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
 static void *power_thread_fn(void *) {
     uint8_t recovery_sha[32];
     power_measure_rc = device_verify_light_fingerprint
@@ -5540,7 +5540,7 @@ static void power_poll_cb(lv_timer_t *) {
         return;
     }
     if (power_poll) { lv_timer_delete(power_poll); power_poll = nullptr; }
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
     if (power_thread_started) {
         pthread_join(power_thread, nullptr);
         power_thread_started = false;
@@ -5616,7 +5616,7 @@ static void build_power_off() {
                 btn_danger(scr, "Power off", power_off_confirm_cb));
     show(scr);
 
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
     if (device_verify_light_fingerprint &&
         pthread_create(&power_thread, nullptr, power_thread_fn, nullptr) == 0) {
         power_thread_started = true;
@@ -5684,7 +5684,7 @@ static struct {
     size_t pass_len;
 } sk_result;
 static bool sk_thread_started;
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
 static pthread_t sk_thread;
 #endif
 
@@ -5701,7 +5701,7 @@ static void sk_close_card_now(bool clear_input) {
 
 static void sk_card_ui_close() {
     if (sk_timer) { lv_timer_delete(sk_timer); sk_timer = nullptr; }
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
     if (sk_thread_started && !sk_work_done) {
         // Worker still owns the card stack: ask it to abandon the result
         // and close on exit; the UI cleanup happens after the join.
@@ -6241,7 +6241,7 @@ static void sk_poll_cb(lv_timer_t *t) {
         return;
     lv_timer_delete(t);
     if (sk_poll_timer == t) sk_poll_timer = nullptr;
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
     if (sk_thread_started) {
         pthread_join(sk_thread, nullptr);
         sk_thread_started = false;
@@ -6250,7 +6250,7 @@ static void sk_poll_cb(lv_timer_t *t) {
     sk_apply_result(sk_work_current);
 }
 
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
 static void *sk_thread_fn(void *arg) {
     uint32_t gen = (uint32_t)(uintptr_t)arg;
     sk_work_fn(gen);
@@ -6263,7 +6263,7 @@ static void *sk_thread_fn(void *arg) {
 #endif
 
 static void sk_start_work() {
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
     if (sk_thread_started && !sk_work_done) {
         // Previous cancelled worker still owns the card: ask it to stop and
         // retry shortly (never wipe the PIN just typed).
@@ -6287,7 +6287,7 @@ static void sk_start_work() {
     sk_work_cancelled = false;
     sk_work_current = ++sk_work_gen;
     sk_card_reset_cancel();
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
     if (pthread_create(&sk_thread, nullptr, sk_thread_fn,
                        (void *)(uintptr_t)sk_work_current) == 0) {
         sk_thread_started = true;
@@ -6944,7 +6944,7 @@ static lv_obj_t *analyze_body;
 static lv_timer_t *analyze_timer;
 static volatile bool analyze_done;
 static device_verify_result_t analyze_res;
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
 static pthread_t analyze_thread;
 static bool analyze_thread_started;
 #endif
@@ -6955,7 +6955,7 @@ static void analyze_work() {
         (void)device_verify_measure(&analyze_res);
     analyze_done = true;
 }
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
 static void *analyze_thread_fn(void *) {
     analyze_work();
     return nullptr;
@@ -7026,15 +7026,17 @@ static void analyze_render() {
 static void analyze_poll_cb(lv_timer_t *) {
     if (!analyze_done) return;
     if (analyze_timer) { lv_timer_delete(analyze_timer); analyze_timer = nullptr; }
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
     if (analyze_thread_started) { pthread_join(analyze_thread, nullptr); analyze_thread_started = false; }
 #endif
     analyze_render();
 }
 
+bool ui_analyze_ready() { return analyze_done && analyze_timer == nullptr; }
+
 static void analyze_stop() {
     if (analyze_timer) { lv_timer_delete(analyze_timer); analyze_timer = nullptr; }
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
     if (analyze_thread_started) { pthread_join(analyze_thread, nullptr); analyze_thread_started = false; }
 #endif
     analyze_done = false;
@@ -7046,7 +7048,7 @@ static void analyze_start(lv_obj_t *body) {
     lv_obj_align(para(body, "Measuring flash partitions...", &inter_15, TEXT_2),
                  LV_ALIGN_TOP_MID, 0, 20);
     analyze_done = false;
-#ifdef GOLDFISH_NEXUS_TARGET
+#if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
     analyze_thread_started = pthread_create(&analyze_thread, nullptr, analyze_thread_fn, nullptr) == 0;
     if (!analyze_thread_started) analyze_work();
 #else

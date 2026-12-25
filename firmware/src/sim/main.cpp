@@ -66,6 +66,9 @@ static uint32_t now_ms() {
 // 240x320); the image is fitted inside. Smaller would be kinder to the app's
 // heap than the board is, larger would fail where the board doesn't.
 #include "fit.h"
+#ifdef KERN_NFC_BACKEND_MOCK
+#include "nfc_mock.h"
+#endif
 #define CAM_W FIT_W
 #define CAM_H FIT_H
 static uint8_t cam_frame[CAM_W * CAM_H];
@@ -294,12 +297,30 @@ bool platform_charger_connected() {
 static uint8_t shot_buf[240 * 320 * 2];
 static lv_display_t *shot_disp;
 
+static bool shots_mode;
 static void pump(int ms) {
     for (int t = 0; t < ms; t += 10) {
         if (fake_clock) fake_ms += 10;
+        if (shots_mode) lv_display_trigger_activity(nullptr);
         lv_timer_handler();
         if (!fake_clock) usleep(10000);
     }
+}
+
+// Wait for a worker-thread result while keeping the scripted (fake) clock
+// moving; real time lets the pthread finish, pump() drives the LVGL poll
+// timer.  Deterministic content: callers pump a fixed settle time after.
+template <typename F>
+static bool shots_wait(F done, int max_ms, const char *what) {
+    for (int t = 0; t < max_ms; t++) {
+        if (done()) return true;
+        pump(10);
+        usleep(1000);
+    }
+    if (done()) return true;
+    fprintf(stderr, "shots: timed out waiting for %s (screen %d)\n", what,
+            (int)ui_current());
+    return false;
 }
 
 static bool save_ppm(const char *path) {
@@ -349,6 +370,7 @@ static int run_shots(const char *dir) {
     // goldfish-nexus: deterministic scripted screenshots (same fake clock as
     // run_control) so the flow's frame count does not depend on host load.
     fake_clock = true;
+    shots_mode = true;
     headless_display();
 
     setenv("SIM_CAMERA", "sim/samples/does-not-exist.png", 1);
@@ -370,28 +392,41 @@ static int run_shots(const char *dir) {
     ui_goto(UI_SETTINGS_BRIGHTNESS); pump(300); save(dir, "1f2_settings_brightness");
     ui_goto(UI_SETTINGS_SCREENSAVER); pump(300); save(dir, "1f3_settings_screensaver");
     ui_goto(UI_SETTINGS_SESSION); pump(300); save(dir, "1f4_settings_session");
-    ui_goto(UI_ABOUT); pump(300); save(dir, "1f5_about");
-    ui_goto(UI_ABOUT); pump(500); save(dir, "1f6_analyze");
+    ui_goto(UI_ABOUT);
+    if (!shots_wait([] { return ui_analyze_ready(); }, 5000, "About analyze")) return 1;
+    pump(300); save(dir, "1f5_about");
+    ui_goto(UI_ABOUT);
+    if (!shots_wait([] { return ui_analyze_ready(); }, 5000, "About analyze (2)")) return 1;
+    pump(500); save(dir, "1f6_analyze");
     ui_goto(UI_HOME); pump(300);
     ui_sk_hub_begin(); pump(300); save(dir, "1g_sk_hub");
-    ui_sk_hub_identify(); pump(700); save(dir, "1h_sk_identify");
+    ui_sk_hub_identify();
+    if (!shots_wait([] { return ui_current() == UI_SK_TEXT; }, 5000, "SeedKeeper identify")) return 1;
+    pump(300); save(dir, "1h_sk_identify");
     ui_goto(UI_SK_HUB); pump(300);
     ui_sk_hub_info(); pump(300); save(dir, "1i_sk_pin");
-    pin(); pump(800); save(dir, "1j_sk_info");
+    pin();
+    if (!shots_wait([] { return ui_current() == UI_SK_TEXT; }, 5000, "SeedKeeper info")) return 1;
+    pump(300); save(dir, "1j_sk_info");
     ui_goto(UI_SK_HUB); pump(300);
     ui_sk_hub_list(); pump(300);
-    pin(); pump(800); save(dir, "1k_sk_secrets");
+    pin();
+    if (!shots_wait([] { return ui_current() == UI_SK_SECRETS; }, 5000, "SeedKeeper list")) return 1;
+    pump(300); save(dir, "1k_sk_secrets");
     ui_sk_secret_open(0); pump(300); save(dir, "1l_sk_secret");
     ui_goto(UI_HOME); pump(300);
     ui_goto(UI_NEW_SEED); pump(300); save(dir, "1m_new_load_seed");
     ui_sk_begin_new(); pump(300); save(dir, "1n_sk_new_pin");
-    pin(); pump(800); save(dir, "1o_sk_new_warning");
+    pin();
+    if (!shots_wait([] { return ui_current() == UI_BACKUP_WARNING; }, 5000, "SeedKeeper new")) return 1;
+    pump(300); save(dir, "1o_sk_new_warning");
     ui_goto(UI_BACKUP_WORDS); pump(300); save(dir, "1p_sk_new_words");
     ui_goto(UI_SEED_READY); pump(500); save(dir, "1q_sk_new_ready");
     ui_goto(UI_HOME); pump(300);
     ui_goto(UI_NEW_SEED); pump(300);
     ui_sk_begin_load(); pump(300); save(dir, "1r_sk_load_pin");
-    pin(); pump(1000);
+    pin();
+    if (!shots_wait([] { return ui_current() == UI_WALLET || ui_current() == UI_SK_ERROR; }, 5000, "SeedKeeper load")) return 1;
     if (ui_current() != UI_WALLET || !wallet_has_seed()) { fprintf(stderr, "SeedKeeper load did not load (screen %d)\n", ui_current()); return 1; }
     pump(300); save(dir, "1s_sk_loaded");
     wallet_wipe(); ui_goto(UI_HOME); pump(300);
@@ -863,7 +898,9 @@ static int run_shots(const char *dir) {
     ui_sk_begin_save(); pump(300); save(dir, "56a_sk_save_warning");
     ui_goto(UI_SK_LABEL); pump(300); save(dir, "56b_sk_label");
     ui_sk_label_ok(nullptr); pump(300); save(dir, "56c_sk_save_pin");
-    pin(); pump(1000); save(dir, "56d_sk_saved");
+    pin();
+    if (!shots_wait([] { return ui_current() == UI_SK_TEXT || ui_current() == UI_SK_ERROR; }, 5000, "SeedKeeper save")) return 1;
+    pump(300); save(dir, "56d_sk_saved");
     if (ui_current() != UI_SK_TEXT) { fprintf(stderr, "SeedKeeper save did not finish (screen %d)\n", ui_current()); return 1; }
     ui_goto(UI_WALLET_OPTIONS); pump(300);
     return 0;
@@ -1040,6 +1077,52 @@ static int run_control() {
             sim_battery_chg = b != 0;
         } else if (!strcmp(line, "saver")) {
             printf("%d\n", ui_screensaver_active() ? 1 : 0);
+        } else if (sscanf(line, "mock_delay %d", &a) == 1) {
+#ifdef KERN_NFC_BACKEND_MOCK
+            kern_nfc_mock_delay(a);
+#else
+            err = "mock backend not built";
+#endif
+        } else if (sscanf(line, "mock_drop_after_login %d", &a) == 1) {
+#ifdef KERN_NFC_BACKEND_MOCK
+            kern_nfc_mock_drop_after_login(a);
+#else
+            err = "mock backend not built";
+#endif
+        } else if (sscanf(line, "mock_swap %d", &a) == 1) {
+#ifdef KERN_NFC_BACKEND_MOCK
+            kern_nfc_mock_swap(a);
+#else
+            err = "mock backend not built";
+#endif
+        } else if (sscanf(line, "mock_replay %d", &a) == 1) {
+#ifdef KERN_NFC_BACKEND_MOCK
+            kern_nfc_mock_replay(a);
+#else
+            err = "mock backend not built";
+#endif
+        } else if (sscanf(line, "mock_drop_next %d", &a) == 1) {
+#ifdef KERN_NFC_BACKEND_MOCK
+            kern_nfc_mock_drop_next(a);
+#else
+            err = "mock backend not built";
+#endif
+        } else if (!strcmp(line, "mock_stats")) {
+#ifdef KERN_NFC_BACKEND_MOCK
+            int p0, s0, d0, p1, s1, d1;
+            kern_nfc_mock_stats(0, &p0, &s0, &d0);
+            kern_nfc_mock_stats(1, &p1, &s1, &d1);
+            printf("A pin=%d save=%d del=%d B pin=%d save=%d del=%d\n",
+                   p0, s0, d0, p1, s1, d1);
+#else
+            err = "mock backend not built";
+#endif
+        } else if (!strcmp(line, "mock_reset")) {
+#ifdef KERN_NFC_BACKEND_MOCK
+            kern_nfc_mock_reset();
+#else
+            err = "mock backend not built";
+#endif
         } else if (!strcmp(line, "hang")) {   // never comes back: for testing what catches that
             for (volatile int i = 0;; i = i + 1) {}
         } else {

@@ -188,7 +188,8 @@ static int card_identify(const char *pin, bool store_pin, bool remember,
   }
   if (seedkeeper_sc_identify(&s_sk) != 0) {
     if (s_sk.auth_failed && err)
-      snprintf(err, err_cap, "Card identity mismatch");
+      snprintf(err, err_cap,
+               expected_fp ? "Different card" : "Card identity mismatch");
     else
       sk_err_status(&s_sk, err, err_cap);
     return -1;

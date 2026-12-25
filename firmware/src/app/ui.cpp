@@ -6885,17 +6885,17 @@ static void analyze_render() {
                  &inter_15, TEXT_2);
     analyze_text(col, "Kernel:", &inter_15, TEXT_3);
     analyze_text(col, analyze_res.uname_a[0] ? analyze_res.uname_a : "unavailable", &inter_15, TEXT_2);
-    analyze_text(col, "Fingerprints below are for reference only. To validate them, open this page from freshly flashed or booted using 'fastboot boot' firmware",
+    analyze_text(col, "Fingerprints below are for reference only. Recovery/Boot fingerprint should match the one in firmware manifest. Device fingerprint (also shown during Power off) is an aggregate of all fingerprints and represents complete state of the device.",
                  &inter_15, TEXT_3);
     if (!analyze_res.ok)
         analyze_text(col, "Measurement incomplete: some partitions could not be read.",
                      &inter_15, RED);
     analyze_hash(col, "Device fingerprint", analyze_res.global_sha);
+    analyze_hash(col, "Recovery (logical)", analyze_res.recovery_logical_sha);
+    analyze_hash(col, "Boot (logical)", analyze_res.boot_logical_sha);
     analyze_hash(col, "Bootloader chain", analyze_res.bootloader_chain_sha);
     analyze_hash(col, "Bootloader (aboot)", analyze_res.aboot_sha);
     analyze_hash(col, "GPT (primary+backup)", analyze_res.gpt_sha);
-    analyze_hash(col, "Recovery (logical)", analyze_res.recovery_logical_sha);
-    analyze_hash(col, "Boot (logical)", analyze_res.boot_logical_sha);
 }
 
 static void analyze_poll_cb(lv_timer_t *) {

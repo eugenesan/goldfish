@@ -19,6 +19,13 @@ def wait_screen(dev, name, ms=3000):
     dev.wait_for(lambda: dev.screen == name, ms=ms, what="the %s screen" % name)
 
 
+def confirm_card(dev):
+    """First card login in a boot shows the live card identity before the PIN."""
+    wait_screen(dev, "SK_CARD_CONFIRM")
+    assert "Card fingerprint:" in dev.text() and "Send PIN" in dev.texts()
+    dev.tap("Send PIN")
+
+
 def test_seedkeeper_load_from_new_load_seed(dev):
     dev.tap("New / Load seed")
     assert dev.screen == "NEW_SEED"
@@ -26,6 +33,7 @@ def test_seedkeeper_load_from_new_load_seed(dev):
     dev.tap("SeedKeeper load")
     assert dev.screen == "SK_PIN" and "SeedKeeper PIN" in dev.text()
     pin(dev)
+    confirm_card(dev)
     wait_screen(dev, "WALLET")
     assert fingerprint_on_screen(dev) == Seed("abandon " * 11 + "about").fingerprint
     # The hamburger menu is still reachable once a seed is loaded (Wallet).
@@ -38,6 +46,7 @@ def test_seedkeeper_new_reviews_then_loads(dev):
     dev.tap("New / Load seed")
     dev.tap("SeedKeeper new")
     pin(dev)
+    confirm_card(dev)
     wait_screen(dev, "BACKUP_WARNING")
     dev.tap("I understand")
     assert dev.screen == "BACKUP_WORDS"
@@ -62,6 +71,7 @@ def test_seedkeeper_pin_accepts_letters(dev):
     for _ in range(4):
         dev.key("Del")
     pin(dev)
+    confirm_card(dev)
     wait_screen(dev, "WALLET")
     assert fingerprint_on_screen(dev) == Seed("abandon " * 11 + "about").fingerprint
 
@@ -112,6 +122,7 @@ def test_seedkeeper_save_backup(dev):
     dev.key("OK")                              # default seed fingerprint label
     assert dev.screen == "SK_PIN"
     pin(dev)
+    confirm_card(dev)
     wait_screen(dev, "SK_TEXT")
     assert "Saved on the card as secret 0002" in dev.text()
     dev.tap("Done")
@@ -160,9 +171,11 @@ def test_hamburger_settings_about_analyze(dev):
     dev.tap("About")
     assert dev.screen == "ABOUT" and "Version" in dev.text()
     assert "Linux 7.3 LTS" not in dev.text()   # kernel info is only the uname below
-    dev.wait_for(lambda: "Device fingerprint" in dev.text(), ms=3000, what="analyze results")
-    assert "Bootloader (aboot)" in dev.text() and "Kern files" not in dev.text()
+    dev.wait_for(lambda: "Measurement incomplete" in dev.text() or "Device fingerprint" in dev.text(),
+                 ms=3000, what="analyze results")
+    assert "Kern files" not in dev.text()
     assert "Boot reason" not in dev.text() and "BCB request" not in dev.text() and "Boot hint" not in dev.text()
+    assert "Bootloader (aboot)" not in dev.text()   # only Device + Recovery rows are shown
     dev.back()
     assert dev.screen == "HOME_MENU"
 

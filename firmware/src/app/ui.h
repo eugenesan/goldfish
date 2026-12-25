@@ -116,6 +116,7 @@ enum UiScreen {
     UI_SETTINGS_SCREENSAVER,
     UI_SETTINGS_SESSION,
     UI_ABOUT,            // hamburger About: version, battery, Analyze Device at the end
+    UI_SK_CARD_CONFIRM,  // first card login this boot: show identity, confirm before PIN
 };
 
 void ui_build();

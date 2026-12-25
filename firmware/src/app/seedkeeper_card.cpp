@@ -22,6 +22,16 @@ static bool s_logged_in;
 static char s_pin[SEEDKEEPER_PIN_MAX + 1];
 static uint8_t s_card_fp[32];
 static bool s_card_identified;
+/* Identity remembered for this powered session: set by Identify (after the
+ * live encrypted 0xAD check) and required when a PIN is sent.  Not secret,
+ * cleared only on power-off (static RAM zero). */
+static uint8_t s_identified_fp[32];
+static bool s_identified_valid;
+/* Fingerprint of the card logged in for the current card session; used to
+ * reject a swapped card on reconnect/relogin. */
+static uint8_t s_session_fp[32];
+static bool s_session_valid;
+static volatile bool s_cancel_requested;
 static uint8_t s_seen_fps[SK_MAX_SEEN][32];
 static int s_seen_count;
 
@@ -38,9 +48,42 @@ static int nfc_transmit(void *ctx, const uint8_t *apdu, size_t apdu_len,
                              sw1, sw2);
 }
 
+static int nfc_cancelled(void *ctx) {
+  (void)ctx;
+  return s_cancel_requested ? 1 : 0;
+}
+
+static int nfc_reactivate(void *ctx) {
+  kern_nfc_t *n = (kern_nfc_t *)ctx;
+  if (!n || !n->ops)
+    return -1;
+  if (kern_nfc_reactivate(n) == 0)
+    return 0;
+  /* Fall back to a full prepare + bounded wait when the chip has not
+   * been configured yet or lost the card. */
+  kern_nfc_close(n);
+  memset(n, 0, sizeof(*n));
+  n->fd = -1;
+  if (kern_nfc_prepare(n) != 0)
+    return -1;
+  return kern_nfc_wait_card_ms(n, 800);
+}
+
 static const kern_seedkeeper_transport_t s_transport = {
     .transmit = nfc_transmit,
+    .reactivate = nfc_reactivate,
+    .cancelled = nfc_cancelled,
 };
+
+void sk_card_cancel_work(void) {
+  s_cancel_requested = true;
+  kern_nfc_cancel();
+}
+
+void sk_card_reset_cancel(void) {
+  s_cancel_requested = false;
+  kern_nfc_reset_cancel();
+}
 
 void sk_card_describe_status(uint16_t sw, char *buf, size_t cap) {
   if (sw == 0 || sw == 0x9000) {
@@ -66,8 +109,10 @@ void sk_card_close() {
   s_open = false;
   s_logged_in = false;
   s_card_identified = false;
+  s_session_valid = false;
   sk_scrub(s_pin, sizeof(s_pin));
   sk_scrub(s_card_fp, sizeof(s_card_fp));
+  sk_scrub(s_session_fp, sizeof(s_session_fp));
   sk_scrub(&s_sk, sizeof(s_sk));
   sk_scrub(&s_nfc, sizeof(s_nfc));
   memset(&s_sk, 0, sizeof(s_sk));
@@ -98,7 +143,8 @@ static void remember_fp(const uint8_t fp[32]) {
 /* Bring up the reader, select the applet, refuse plaintext cards, establish
  * the secure channel and read the authentikey fingerprint.  No PIN involved. */
 static int card_identify(const char *pin, bool store_pin, bool remember,
-                         bool *is_new, char *err, size_t err_cap) {
+                         const uint8_t *expected_fp, bool *is_new, char *err,
+                         size_t err_cap) {
   s_logged_in = false;
   s_card_identified = false;
   memset(s_card_fp, 0, sizeof(s_card_fp));
@@ -118,6 +164,8 @@ static int card_identify(const char *pin, bool store_pin, bool remember,
   }
   seedkeeper_init(&s_sk, s_transport, &s_nfc);
   seedkeeper_require_secure_channel(&s_sk, 1);
+  if (expected_fp)
+    seedkeeper_set_expected_authentikey_fp(&s_sk, expected_fp);
   s_open = true;
   if (seedkeeper_refresh(&s_sk) != 0) {
     sk_err_status(&s_sk, err, err_cap);
@@ -145,9 +193,23 @@ static int card_identify(const char *pin, bool store_pin, bool remember,
       sk_err_status(&s_sk, err, err_cap);
     return -1;
   }
+  /* Liveness proof: a recorded 0x81 handshake reply cannot answer an
+   * encrypted 0xAD through the fresh ECDH session. */
+  if (seedkeeper_verify_authentikey_live(&s_sk) != 0) {
+    if (s_sk.auth_failed && err)
+      snprintf(err, err_cap, "Card identity mismatch");
+    else if (err)
+      snprintf(err, err_cap, "Card did not prove its identity");
+    return -1;
+  }
   if (seedkeeper_authentikey_fingerprint(&s_sk, s_card_fp) != 0) {
     if (err)
       snprintf(err, err_cap, "Could not read card identity");
+    return -1;
+  }
+  if (expected_fp && memcmp(s_card_fp, expected_fp, 32) != 0) {
+    if (err)
+      snprintf(err, err_cap, "Different card");
     return -1;
   }
   s_card_identified = true;
@@ -155,13 +217,17 @@ static int card_identify(const char *pin, bool store_pin, bool remember,
     *is_new = remember && !seen_before(s_card_fp);
   if (remember)
     remember_fp(s_card_fp);
+  if (!pin) {
+    /* Identify establishes the fingerprint this powered session expects
+     * for PIN login. */
+    memcpy(s_identified_fp, s_card_fp, 32);
+    s_identified_valid = true;
+  }
   if (pin) {
     if (store_pin) {
       sk_scrub(s_pin, sizeof(s_pin));
       snprintf(s_pin, sizeof(s_pin), "%s", pin);
     }
-    /* Pin the identified fingerprint for the login that follows. */
-    seedkeeper_set_expected_authentikey_fp(&s_sk, s_card_fp);
     if (seedkeeper_verify_pin(&s_sk, pin) != 0) {
       if (s_sk.auth_failed && err)
         snprintf(err, err_cap, "Card changed; tap it again");
@@ -175,13 +241,16 @@ static int card_identify(const char *pin, bool store_pin, bool remember,
 }
 
 int sk_card_identify(uint8_t fp[32], bool *is_new, char *err, size_t err_cap) {
+  sk_card_reset_cancel();
   sk_card_close();
-  if (card_identify(nullptr, false, true, is_new, err, err_cap) != 0)
+  if (card_identify(nullptr, false, true, nullptr, is_new, err, err_cap) != 0)
     return -1;
   if (fp)
     memcpy(fp, s_card_fp, 32);
   return 0;
 }
+
+bool sk_card_identified() { return s_identified_valid; }
 
 int sk_card_login(const char *pin, char *err, size_t err_cap) {
   if (!pin || strlen(pin) < SEEDKEEPER_PIN_MIN ||
@@ -191,8 +260,22 @@ int sk_card_login(const char *pin, char *err, size_t err_cap) {
                SEEDKEEPER_PIN_MIN, SEEDKEEPER_PIN_MAX);
     return -1;
   }
+  if (!s_identified_valid) {
+    if (err)
+      snprintf(err, err_cap, "Identify the card first (SeedKeeper > Identify)");
+    return -1;
+  }
+  sk_card_reset_cancel();
+  uint8_t expected[32];
+  memcpy(expected, s_identified_fp, 32);
   sk_card_close();
-  return card_identify(pin, true, false, nullptr, err, err_cap);
+  int rc = card_identify(pin, true, false, expected, nullptr, err, err_cap);
+  if (rc == 0) {
+    memcpy(s_session_fp, expected, 32);
+    s_session_valid = true;
+  }
+  sk_scrub(expected, sizeof(expected));
+  return rc;
 }
 
 int sk_card_relogin(char *err, size_t err_cap) {
@@ -201,13 +284,25 @@ int sk_card_relogin(char *err, size_t err_cap) {
       snprintf(err, err_cap, "PIN not entered");
     return -1;
   }
+  if (!s_session_valid) {
+    if (err)
+      snprintf(err, err_cap, "Identify the card first (SeedKeeper > Identify)");
+    return -1;
+  }
   char pin[SEEDKEEPER_PIN_MAX + 1];
+  uint8_t expected[32];
   snprintf(pin, sizeof(pin), "%s", s_pin);
+  memcpy(expected, s_session_fp, 32);
   if (s_open)
     kern_nfc_close(&s_nfc);
   s_open = false;
-  int rc = card_identify(pin, false, false, nullptr, err, err_cap);
+  int rc = card_identify(pin, false, false, expected, nullptr, err, err_cap);
+  if (rc == 0) {
+    memcpy(s_session_fp, expected, 32);
+    s_session_valid = true;
+  }
   sk_scrub(pin, sizeof(pin));
+  sk_scrub(expected, sizeof(expected));
   return rc;
 }
 
@@ -332,17 +427,6 @@ int sk_card_delete(uint16_t id, char *err, size_t err_cap) {
   return -1;
 }
 
-static void cleanup_temp_secrets(void) {
-  kern_seedkeeper_header_t hdrs[32];
-  size_t n = 32;
-  if (seedkeeper_list_headers(&s_sk, hdrs, &n) != 0)
-    return;
-  for (size_t i = 0; i < n; i++) {
-    if (hdrs[i].label_valid && strcmp(hdrs[i].label, SK_TEMP_LABEL) == 0)
-      (void)seedkeeper_reset_secret(&s_sk, hdrs[i].id);
-  }
-}
-
 int sk_card_generate_seed(SeedEntropy *out, char *err, size_t err_cap) {
   if (!out) {
     if (err)
@@ -355,7 +439,6 @@ int sk_card_generate_seed(SeedEntropy *out, char *err, size_t err_cap) {
       snprintf(err, err_cap, "Card not open");
     return -1;
   }
-  cleanup_temp_secrets();
   uint16_t id = 0;
   uint8_t fp[SEEDKEEPER_FINGERPRINT_SIZE];
   int rc = seedkeeper_generate_masterseed(
@@ -393,12 +476,19 @@ int sk_card_generate_seed(SeedEntropy *out, char *err, size_t err_cap) {
     sk_scrub(out, sizeof(*out));
     return -1;
   }
-  /* Best-effort: remove any entropy companion or temp orphan. */
-  cleanup_temp_secrets();
+  /* Only the temporary secret created by this operation is removed; never
+   * scan by label (a user secret may legitimately share a label). */
   return 0;
 }
 
-int sk_card_load_secret(uint16_t id, char *err, size_t err_cap) {
+int sk_card_load_prepare(uint16_t id, SeedEntropy *out, char *passphrase,
+                         size_t pass_cap, size_t *pass_len, char *err,
+                         size_t err_cap) {
+  if (!out || !passphrase || !pass_len)
+    return -1;
+  memset(out, 0, sizeof(*out));
+  passphrase[0] = 0;
+  *pass_len = 0;
   if (!s_logged_in) {
     if (err)
       snprintf(err, err_cap, "Card not open");
@@ -413,11 +503,10 @@ int sk_card_load_secret(uint16_t id, char *err, size_t err_cap) {
   uint8_t entropy[64];
   uint8_t stored_seed[64];
   size_t entropy_len = 0, stored_len = 0;
-  char passphrase[256];
-  size_t pass_len = 0;
+  size_t plen = 0;
   int rc = seedkeeper_unpack_bip39(secret, secret_len, entropy,
                                    sizeof(entropy), &entropy_len, passphrase,
-                                   sizeof(passphrase), &pass_len);
+                                   pass_cap, &plen);
   if (rc == 0)
     rc = seedkeeper_bip39_master_seed(secret, secret_len, stored_seed,
                                       sizeof(stored_seed), &stored_len);
@@ -426,16 +515,15 @@ int sk_card_load_secret(uint16_t id, char *err, size_t err_cap) {
     if (err)
       snprintf(err, err_cap, "Secret is not a BIP39 Masterseed");
     sk_scrub(entropy, sizeof(entropy));
-    sk_scrub(passphrase, sizeof(passphrase));
+    sk_scrub(passphrase, pass_cap);
     return -1;
   }
-
   char *mnemonic = nullptr;
   uint8_t derived[64];
   bool ok = bip39_mnemonic_from_bytes(nullptr, entropy, entropy_len,
                                       &mnemonic) == WALLY_OK &&
             mnemonic &&
-            bip39_mnemonic_to_seed512(mnemonic, pass_len ? passphrase : "",
+            bip39_mnemonic_to_seed512(mnemonic, plen ? passphrase : "",
                                       derived, sizeof(derived)) == WALLY_OK &&
             stored_len == sizeof(derived) &&
             memcmp(stored_seed, derived, sizeof(derived)) == 0;
@@ -443,29 +531,50 @@ int sk_card_load_secret(uint16_t id, char *err, size_t err_cap) {
     wally_free_string(mnemonic);
   sk_scrub(derived, sizeof(derived));
   sk_scrub(stored_seed, sizeof(stored_seed));
-  if (!ok) {
+  if (!ok || entropy_len > sizeof(out->bytes)) {
     if (err)
       snprintf(err, err_cap, "Card secret does not match its seed");
     sk_scrub(entropy, sizeof(entropy));
+    sk_scrub(passphrase, pass_cap);
+    return -1;
+  }
+  memcpy(out->bytes, entropy, entropy_len);
+  out->len = entropy_len;
+  *pass_len = plen;
+  sk_scrub(entropy, sizeof(entropy));
+  return 0;
+}
+
+int sk_card_load_apply(const SeedEntropy *e, const char *passphrase,
+                       size_t pass_len) {
+  if (!e || !e->len)
+    return -1;
+  psbt_clear();
+  multisig_clear();
+  bool ok = wallet_load(*e);
+  if (ok && pass_len && passphrase)
+    ok = wallet_set_passphrase(passphrase);
+  if (!ok) {
+    wallet_wipe();
+    return -1;
+  }
+  return 0;
+}
+
+int sk_card_load_secret(uint16_t id, char *err, size_t err_cap) {
+  SeedEntropy e;
+  char passphrase[256];
+  size_t pass_len = 0;
+  if (sk_card_load_prepare(id, &e, passphrase, sizeof(passphrase), &pass_len,
+                           err, err_cap) != 0) {
+    seedqr_wipe(&e);
     sk_scrub(passphrase, sizeof(passphrase));
     return -1;
   }
-
-  SeedEntropy e;
-  memset(&e, 0, sizeof(e));
-  memcpy(e.bytes, entropy, entropy_len);
-  e.len = entropy_len;
-  sk_scrub(entropy, sizeof(entropy));
-
-  psbt_clear();
-  multisig_clear();
-  ok = wallet_load(e);
-  if (ok && pass_len)
-    ok = wallet_set_passphrase(passphrase);
+  int rc = sk_card_load_apply(&e, passphrase, pass_len);
   seedqr_wipe(&e);
   sk_scrub(passphrase, sizeof(passphrase));
-  if (!ok) {
-    wallet_wipe();
+  if (rc != 0) {
     if (err)
       snprintf(err, err_cap, "Could not load the card's seed");
     return -1;

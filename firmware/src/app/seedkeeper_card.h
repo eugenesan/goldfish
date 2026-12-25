@@ -16,6 +16,9 @@
 
 // Close any open reader/session and wipe its secrets.  Safe to call anytime.
 void sk_card_close();
+void sk_card_cancel_work();
+void sk_card_reset_cancel();
+bool sk_card_identified();
 
 // Standalone read-only identification (no PIN): SELECT, GET_STATUS, secure
 // channel init and authentikey fingerprint.  `is_new` reports whether this
@@ -54,8 +57,16 @@ int sk_card_delete(uint16_t id, char *err, size_t err_cap);
 int sk_card_generate_seed(SeedEntropy *out, char *err, size_t err_cap);
 
 // Export the chosen mnemonic-type secret, unpack its BIP39 payload (entropy +
-// optional stored passphrase), verify the stored master seed, and load it into
-// Goldfish's wallet (passphrase applied when the secret carried one).
+// optional stored passphrase), verify the stored master seed.  The UI must
+// call sk_card_load_apply() on the UI thread for the result (worker threads
+// only prepare data, never mutate wallet state).
+int sk_card_load_prepare(uint16_t id, SeedEntropy *out, char *passphrase,
+                         size_t pass_cap, size_t *pass_len, char *err,
+                         size_t err_cap);
+int sk_card_load_apply(const SeedEntropy *e, const char *passphrase,
+                       size_t pass_len);
+
+// Convenience wrapper (prepare + apply in the caller's thread).
 int sk_card_load_secret(uint16_t id, char *err, size_t err_cap);
 
 // Save the loaded seed to the card as a BIP39 Masterseed secret with `label`

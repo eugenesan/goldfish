@@ -36,6 +36,7 @@ using namespace th;
 // Nexus target links components/nexus5/device_verify.c.
 extern "C" int device_verify_measure(device_verify_result_t *out) __attribute__((weak));
 extern "C" void device_verify_words4(const uint8_t sha[32], char w1[32], char w2[32], char w3[32], char w4[32]) __attribute__((weak));
+bool wipe_arm_failed(void) __attribute__((weak));
 extern "C" int device_verify_light_fingerprint(uint8_t global_sha[32], uint8_t recovery_sha[32]) __attribute__((weak));
 
 static UiScreen current = UI_HOME;
@@ -593,6 +594,11 @@ static void build_home() {
     lv_obj_align(logo, LV_ALIGN_TOP_MID, 0, 16);
     lv_obj_align(text(scr, "goldfish", &rethink_32, TEXT), LV_ALIGN_TOP_MID, 0, 74);
     lv_obj_align(para(scr, "Sign and forget."), LV_ALIGN_TOP_MID, 0, 114);
+#if defined(GOLDFISH_NEXUS_TARGET) && !defined(GOLDFISH_BARE_SHELL)
+    if (wipe_arm_failed && wipe_arm_failed())
+        lv_obj_align(text(scr, "WARNING: RAM wipe unavailable", &inter_13, RED),
+                     LV_ALIGN_TOP_MID, 0, 142);
+#endif
     home_menu_button(scr);
     // The board has no Wi-Fi or Bluetooth hardware, and this firmware has no USB stack
     // (USB is power only): say so where a phone shows its radios.
@@ -4846,7 +4852,16 @@ static void build_psbt_overview() {
     if (uni) rows[nrows++] = {"Sighash", "UNIFIED|ALL", ACCENT, true};
     rows[nrows++] = {"Fee", fee, fee_color(TEXT), true};
     rows[nrows++] = {"Change", review.change ? chg : "None", review.change ? (far_change ? AMBER : GREEN) : TEXT_3, true};
-    kv_card(scroll_area(scr, BAR + 92), rows, nrows);
+    lv_obj_t *area = scroll_area(scr, BAR + 92);
+    lv_obj_t *kvc = kv_card(area, rows, nrows);
+    if (uni) {
+        lv_obj_t *w = text(area,
+                           "UNIFIED sighash (0x21) is not valid on BTC — this PSBT is likely from XBT (eX Bitcoin). Sign only if that is your intention.",
+                           &inter_13, AMBER, LV_TEXT_ALIGN_LEFT);
+        lv_label_set_long_mode(w, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(w, CW);
+        lv_obj_align_to(w, kvc, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 10);
+    }
 
     out_index = 0;
     place_bottom(btn_primary(scr, "Check addresses", go_cb, GO(UI_PSBT_OUTPUT)));
@@ -5054,7 +5069,11 @@ static void build_psbt_sign() {
     swipe_hint = text(sl, "Slide to sign", &inter_15, TEXT_2);
     lv_obj_align(swipe_hint, LV_ALIGN_CENTER, 14, 0);
 
-    lv_obj_t *foot = text(scr, "This only signs. Your wallet sends it.", &inter_13, TEXT_3);
+    lv_obj_t *foot = text(scr,
+                          review.has_unified
+                              ? "UNIFIED (0x21): XBT, not BTC. Sign only if intended."
+                              : "This only signs. Your wallet sends it.",
+                          &inter_13, review.has_unified ? AMBER : TEXT_3);
     lv_obj_align(foot, LV_ALIGN_BOTTOM_MID, 0, -M);
 
     // The fee note goes under the card; when long amounts stacked under their
@@ -5460,7 +5479,7 @@ static void power_format_fingerprint() {
     if (!power_fp_label)
         return;
     if (power_measure_rc != 0 || !device_verify_words4) {
-        lv_label_set_text(power_fp_label, "unavailable");
+        lv_label_set_text(power_fp_label, "Measurement incomplete");
         return;
     }
     char w1[32] = "", w2[32] = "", w3[32] = "", w4[32] = "";
@@ -5536,17 +5555,20 @@ static void power_off_cancel_cb(lv_event_t *) {
     ui_goto(back);
 }
 static void ui_wipe_and_power_off() {
+    /* Emergency/confirmed power-off must never wait for a worker or
+     * measurement: stop card work, wipe RAM state and power off now. */
+    sk_card_cancel_work();
     psbt_clear();
     multisig_clear();
     wallet_wipe();
     loaded_child[0] = 0;
-    sk_card_ui_close();
     new_seed_wipe();
     platform_backlight(0);
     platform_power_off();
 }
 static void power_off_confirm_cb(lv_event_t *) {
-    power_stop();
+    /* Independent of the fingerprint measurement (as in kern): do not
+     * wait for power_thread or the flash scan; process exit covers it. */
     ui_wipe_and_power_off();
 }
 static void build_power_off() {
@@ -5631,9 +5653,10 @@ static char sk_label_disp[SEEDKEEPER_MAX_LABEL + 16];
 static char sk_err_text[96];
 static char sk_text_title[32];
 static char sk_text_body[1024];
-static kern_seedkeeper_header_t sk_headers[32];
+#define SK_MAX_HEADERS 128
+static kern_seedkeeper_header_t sk_headers[SK_MAX_HEADERS];
 static size_t sk_header_count;
-static int sk_mnemonic_idx[32];
+static int sk_mnemonic_idx[SK_MAX_HEADERS];
 static size_t sk_mnemonic_count;
 static int sk_selected = -1;
 static uint16_t sk_delete_id;
@@ -5652,16 +5675,28 @@ static volatile bool sk_work_done;
 static volatile bool sk_work_cancelled;
 static uint32_t sk_work_gen, sk_work_current;
 static char sk_pin_copy[SEEDKEEPER_PIN_MAX + 1];
-static struct { int kind; UiScreen screen; char err[96]; } sk_result;
+static struct {
+    int kind;
+    UiScreen screen;
+    char err[96];
+    SeedEntropy seed;
+    char passphrase[256];
+    size_t pass_len;
+} sk_result;
 static bool sk_thread_started;
 #ifdef GOLDFISH_NEXUS_TARGET
 static pthread_t sk_thread;
 #endif
 
-static void sk_close_card_now() {
+static void sk_close_card_now(bool clear_input) {
     sk_card_close();
-    secure_zero(sk_pin, sizeof(sk_pin));
-    secure_zero(sk_pin_disp, sizeof(sk_pin_disp));
+    secure_zero(sk_pin_copy, sizeof(sk_pin_copy));
+    secure_zero(sk_result.passphrase, sizeof(sk_result.passphrase));
+    seedqr_wipe(&sk_result.seed);
+    if (clear_input) {
+        secure_zero(sk_pin, sizeof(sk_pin));
+        secure_zero(sk_pin_disp, sizeof(sk_pin_disp));
+    }
 }
 
 static void sk_card_ui_close() {
@@ -5672,10 +5707,15 @@ static void sk_card_ui_close() {
         // and close on exit; the UI cleanup happens after the join.
         sk_work_cancelled = true;
         sk_work_gen++;
+        sk_card_cancel_work();
         return;
     }
+    if (sk_thread_started) {
+        pthread_join(sk_thread, nullptr);
+        sk_thread_started = false;
+    }
 #endif
-    sk_close_card_now();
+    sk_close_card_now(true);
 }
 
 static void sk_fail(const char *msg, UiScreen back) {
@@ -5705,6 +5745,29 @@ static const char *sk_rights_name(uint8_t rights) {
         default: return "Forbidden";
     }
 }
+static void sk_format_card_identity(const uint8_t fp[32], bool is_new, bool confirm) {
+    char w1[32], w2[32], w3[32], w4[32], hex[17], sha[65];
+    sk_card_fingerprint_words(fp, w1, sizeof(w1), w2, sizeof(w2), w3, sizeof(w3), w4, sizeof(w4), hex);
+    {
+        static const char hx[] = "0123456789abcdef";
+        for (int i = 0; i < 32; i++) {
+            sha[2 * i] = hx[fp[i] >> 4];
+            sha[2 * i + 1] = hx[fp[i] & 15];
+        }
+        sha[64] = 0;
+    }
+    snprintf(sk_text_title, sizeof(sk_text_title), "Card");
+    if (confirm) {
+        snprintf(sk_text_body, sizeof(sk_text_body),
+                 "%sThis card has not been identified this session.\n\nCard fingerprint:\n%s %s %s %s\n\nCard ID:\n%s\n\nSHA256:\n%s\n\nCheck the words and SHA256 match the card in your hand before sending the PIN.",
+                 is_new ? "NEW CARD\n\n" : "", w1, w2, w3, w4, hex, sha);
+    } else {
+        snprintf(sk_text_body, sizeof(sk_text_body),
+                 "%sCard fingerprint:\n%s %s %s %s\n\nCard ID:\n%s\n\nSHA256:\n%s\n\nCheck the words match the card in your hand.",
+                 is_new ? "NEW CARD\n" : "", w1, w2, w3, w4, hex, sha);
+    }
+}
+
 static void sk_header_label(const kern_seedkeeper_header_t *h, char *out, size_t cap) {
     if (h->label_valid && h->label[0]) snprintf(out, cap, "%s", h->label);
     else snprintf(out, cap, "Secret %04x", h->id);
@@ -5831,6 +5894,7 @@ static UiScreen sk_busy_back_screen() {
 static void sk_busy_cancel_cb(lv_event_t *) {
     sk_work_cancelled = true;
     sk_work_gen++;
+    sk_card_cancel_work();
     ui_goto(sk_busy_back_screen());
 }
 static void sk_busy_tick(lv_timer_t *t);
@@ -5975,23 +6039,12 @@ static void sk_work_fn(uint32_t gen) {
         uint8_t fp[32];
         bool is_new = false;
         if (sk_card_identify(fp, &is_new, err, sizeof(err)) != 0) {
-            sk_result_fail(err, UI_SK_HUB);
+            sk_result_fail(sk_work_was_cancelled(gen) ? "Cancelled" : err,
+                           UI_SK_HUB);
             return;
         }
-        char w1[32], w2[32], w3[32], w4[32], hex[17], sha[65];
-        sk_card_fingerprint_words(fp, w1, sizeof(w1), w2, sizeof(w2), w3, sizeof(w3), w4, sizeof(w4), hex);
-        {
-            static const char hx[] = "0123456789abcdef";
-            for (int i = 0; i < 32; i++) {
-                sha[2 * i] = hx[fp[i] >> 4];
-                sha[2 * i + 1] = hx[fp[i] & 15];
-            }
-            sha[64] = 0;
-        }
-        snprintf(sk_text_title, sizeof(sk_text_title), "Card");
-        snprintf(sk_text_body, sizeof(sk_text_body),
-                 "%sCard fingerprint:\n%s %s %s %s\n\nCard ID:\n%s\n\nSHA256:\n%s\n\nCheck the words match the card in your hand.",
-                 is_new ? "NEW CARD\n" : "", w1, w2, w3, w4, hex, sha);
+        if (sk_work_was_cancelled(gen)) return;
+        sk_format_card_identity(fp, is_new, false);
         sk_text_back_screen = UI_SK_HUB;
         sk_result_goto(UI_SK_TEXT);
         return;
@@ -6002,14 +6055,28 @@ static void sk_work_fn(uint32_t gen) {
                       sk_flow == SK_FLOW_SAVE || sk_flow == SK_FLOW_HUB_LIST ||
                       sk_flow == SK_FLOW_HUB_INFO;
     if (need_login && !sk_card_logged_in()) {
-        if (sk_card_login(sk_pin_copy, err, sizeof(err)) != 0) {
-            UiScreen back = (sk_flow == SK_FLOW_SAVE) ? UI_SK_PIN
-                            : (sk_flow == SK_FLOW_HUB_LIST || sk_flow == SK_FLOW_HUB_INFO) ? UI_SK_PIN
-                            : UI_SK_PIN;
-            sk_result_fail(err, back);
+        if (!sk_card_identified()) {
+            uint8_t fp[32];
+            bool is_new = false;
+            if (sk_card_identify(fp, &is_new, err, sizeof(err)) != 0) {
+                sk_result_fail(sk_work_was_cancelled(gen) ? "Cancelled" : err,
+                               sk_pin_back ? sk_pin_back : UI_SK_HUB);
+                return;
+            }
+            if (sk_work_was_cancelled(gen)) return;
+            sk_format_card_identity(fp, is_new, true);
+            sk_result.kind = 5; /* UI confirms identity before PIN */
             return;
         }
+        if (sk_card_login(sk_pin_copy, err, sizeof(err)) != 0) {
+            secure_zero(sk_pin_copy, sizeof(sk_pin_copy));
+            sk_result_fail(sk_work_was_cancelled(gen) ? "Cancelled" : err,
+                           sk_pin_back ? sk_pin_back : UI_SK_PIN);
+            return;
+        }
+        secure_zero(sk_pin_copy, sizeof(sk_pin_copy));
     }
+    if (sk_work_was_cancelled(gen)) return;
     if (sk_flow == SK_FLOW_LOAD) {
         if (sk_step == 0) {
             size_t count = sizeof(sk_headers) / sizeof(sk_headers[0]);
@@ -6020,12 +6087,11 @@ static void sk_work_fn(uint32_t gen) {
             sk_header_count = count;
             sk_mnemonic_count = 0;
             for (size_t i = 0; i < count && i < sizeof(sk_headers) / sizeof(sk_headers[0]); i++) {
-                if (sk_headers[i].type == SEEDKEEPER_TYPE_MASTERSEED ||
-                    sk_headers[i].type == SEEDKEEPER_TYPE_BIP39_MNEMONIC)
+                if (sk_headers[i].type == SEEDKEEPER_TYPE_MASTERSEED)
                     sk_mnemonic_idx[sk_mnemonic_count++] = (int)i;
             }
             if (sk_mnemonic_count == 0) {
-                sk_result_fail("No mnemonic backups on the card", UI_SK_PIN);
+                sk_result_fail("No masterseed backups on the card", UI_SK_PIN);
                 return;
             }
             if (sk_mnemonic_count == 1) {
@@ -6042,31 +6108,39 @@ static void sk_work_fn(uint32_t gen) {
                 sk_result_fail("No secret chosen", UI_SK_PIN);
                 return;
             }
-            if (sk_card_load_secret(sk_headers[sk_selected].id, err, sizeof(err)) != 0) {
-                sk_result_fail(err, UI_SK_PIN);
+            if (sk_work_was_cancelled(gen)) return;
+            if (sk_card_load_prepare(sk_headers[sk_selected].id, &sk_result.seed,
+                                     sk_result.passphrase,
+                                     sizeof(sk_result.passphrase),
+                                     &sk_result.pass_len, err, sizeof(err)) != 0) {
+                sk_result_fail(sk_work_was_cancelled(gen) ? "Cancelled" : err,
+                               UI_SK_PIN);
                 return;
             }
-            sk_result_goto(UI_WALLET);
+            if (sk_work_was_cancelled(gen)) {
+                seedqr_wipe(&sk_result.seed);
+                secure_zero(sk_result.passphrase, sizeof(sk_result.passphrase));
+                return;
+            }
+            sk_result.kind = 3; /* UI thread applies wallet load */
             return;
         }
     }
     if (sk_flow == SK_FLOW_NEW) {
-        SeedEntropy e;
-        if (sk_card_generate_seed(&e, err, sizeof(err)) != 0) {
-            sk_result_fail(err, UI_SK_PIN);
+        if (sk_work_was_cancelled(gen)) return;
+        if (sk_card_generate_seed(&sk_result.seed, err, sizeof(err)) != 0) {
+            sk_result_fail(sk_work_was_cancelled(gen) ? "Cancelled" : err,
+                           UI_SK_PIN);
             return;
         }
-        pending = e;
-        seedqr_wipe(&e);
-        new_words = 24;
-        backup_existing = false;
-        backup_menu = false;
-        backup_kind = 0;
-        backup_cancel = UI_NEW_SEED;
-        ready_fp[0] = 0;
-        sk_result_goto(UI_BACKUP_WARNING);
+        if (sk_work_was_cancelled(gen)) {
+            seedqr_wipe(&sk_result.seed);
+            return;
+        }
+        sk_result.kind = 4; /* UI thread installs pending seed */
         return;
     }
+    if (sk_work_was_cancelled(gen)) return;
     if (sk_flow == SK_FLOW_SAVE) {
         if (sk_card_save_loaded(sk_label_buf, &sk_saved_id, err, sizeof(err)) != 0) {
             sk_result_fail(err, UI_SK_PIN);
@@ -6080,6 +6154,7 @@ static void sk_work_fn(uint32_t gen) {
         sk_result_goto(UI_SK_TEXT);
         return;
     }
+    if (sk_work_was_cancelled(gen)) return;
     if (sk_flow == SK_FLOW_HUB_LIST) {
         size_t count = sizeof(sk_headers) / sizeof(sk_headers[0]);
         if (sk_card_list(sk_headers, &count, err, sizeof(err)) != 0) {
@@ -6090,6 +6165,7 @@ static void sk_work_fn(uint32_t gen) {
         sk_result_goto(UI_SK_SECRETS);
         return;
     }
+    if (sk_work_was_cancelled(gen)) return;
     if (sk_flow == SK_FLOW_HUB_INFO) {
         kern_seedkeeper_card_status_t st;
         kern_seedkeeper_memory_status_t mem;
@@ -6109,6 +6185,7 @@ static void sk_work_fn(uint32_t gen) {
         sk_result_goto(UI_SK_TEXT);
         return;
     }
+    if (sk_work_was_cancelled(gen)) return;
     if (sk_flow == SK_FLOW_HUB_DELETE) {
         if (!sk_card_logged_in() && sk_card_relogin(err, sizeof(err)) != 0) {
             sk_result_fail(err, UI_SK_HUB);
@@ -6129,13 +6206,34 @@ static void sk_work_fn(uint32_t gen) {
 
 static void sk_apply_result(uint32_t gen) {
     if (gen != sk_work_current || sk_work_cancelled || gen != sk_work_gen) {
-        sk_close_card_now();
+        sk_close_card_now(false);
         return;
     }
-    if (sk_result.kind == 1)
+    if (sk_result.kind == 1) {
         sk_fail(sk_result.err, sk_result.screen);
-    else if (sk_result.kind == 2)
+    } else if (sk_result.kind == 2) {
         ui_goto(sk_result.screen);
+    } else if (sk_result.kind == 3) {
+        /* Card load is applied on the UI thread only if still current. */
+        bool ok = sk_card_load_apply(&sk_result.seed, sk_result.passphrase,
+                                     sk_result.pass_len) == 0;
+        seedqr_wipe(&sk_result.seed);
+        secure_zero(sk_result.passphrase, sizeof(sk_result.passphrase));
+        if (ok) ui_goto(UI_WALLET);
+        else sk_fail("Could not load the card's seed", UI_SK_PIN);
+    } else if (sk_result.kind == 4) {
+        pending = sk_result.seed;
+        seedqr_wipe(&sk_result.seed);
+        new_words = 24;
+        backup_existing = false;
+        backup_menu = false;
+        backup_kind = 0;
+        backup_cancel = UI_NEW_SEED;
+        ready_fp[0] = 0;
+        ui_goto(UI_BACKUP_WARNING);
+    } else if (sk_result.kind == 5) {
+        ui_goto(UI_SK_CARD_CONFIRM);
+    }
 }
 
 static void sk_poll_cb(lv_timer_t *t) {
@@ -6156,6 +6254,7 @@ static void sk_poll_cb(lv_timer_t *t) {
 static void *sk_thread_fn(void *arg) {
     uint32_t gen = (uint32_t)(uintptr_t)arg;
     sk_work_fn(gen);
+    secure_zero(sk_pin_copy, sizeof(sk_pin_copy));
     if (sk_work_was_cancelled(gen))
         sk_card_close();   // UI zeroes the PIN after joining
     sk_work_done = true;
@@ -6166,7 +6265,9 @@ static void *sk_thread_fn(void *arg) {
 static void sk_start_work() {
 #ifdef GOLDFISH_NEXUS_TARGET
     if (sk_thread_started && !sk_work_done) {
-        // Previous cancelled worker still owns the card: retry shortly.
+        // Previous cancelled worker still owns the card: ask it to stop and
+        // retry shortly (never wipe the PIN just typed).
+        sk_card_cancel_work();
         if (sk_timer) lv_timer_delete(sk_timer);
         sk_timer = lv_timer_create(sk_busy_tick, 150, nullptr);
         lv_timer_set_repeat_count(sk_timer, 1);
@@ -6175,14 +6276,17 @@ static void sk_start_work() {
     if (sk_thread_started) {
         pthread_join(sk_thread, nullptr);
         sk_thread_started = false;
-        sk_close_card_now();
+        sk_close_card_now(false);
     }
 #endif
     memcpy(sk_pin_copy, sk_pin, sizeof(sk_pin_copy));
+    secure_zero(sk_result.passphrase, sizeof(sk_result.passphrase));
+    seedqr_wipe(&sk_result.seed);
     memset(&sk_result, 0, sizeof(sk_result));
     sk_work_done = false;
     sk_work_cancelled = false;
     sk_work_current = ++sk_work_gen;
+    sk_card_reset_cancel();
 #ifdef GOLDFISH_NEXUS_TARGET
     if (pthread_create(&sk_thread, nullptr, sk_thread_fn,
                        (void *)(uintptr_t)sk_work_current) == 0) {
@@ -6192,6 +6296,7 @@ static void sk_start_work() {
     }
 #endif
     sk_work_fn(sk_work_current);
+    secure_zero(sk_pin_copy, sizeof(sk_pin_copy));
     sk_thread_started = false;
     sk_apply_result(sk_work_current);
 }
@@ -6227,6 +6332,28 @@ static void build_sk_text() {
     lv_obj_set_width(p, CW - 28);
     lv_obj_align(p, LV_ALIGN_TOP_LEFT, 0, 0);
     place_bottom(btn_primary(scr, "Done", sk_text_done_cb));
+    show(scr);
+}
+
+static void sk_card_confirm_cancel_cb(lv_event_t *) {
+    ui_goto(sk_pin_back ? sk_pin_back : UI_SK_HUB);
+}
+static void sk_card_confirm_ok_cb(lv_event_t *) {
+    ui_goto(UI_SK_BUSY);
+}
+static void build_sk_card_confirm() {
+    lv_obj_t *scr = screen();
+    topbar(scr, "Check card", sk_card_confirm_cancel_cb);
+    lv_obj_t *area = scroll_area(scr, BAR + 6);
+    lv_obj_t *c = card(area, CW, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_all(c, 14, 0);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_t *p = text(c, sk_text_body, &inter_15, TEXT, LV_TEXT_ALIGN_LEFT);
+    lv_label_set_long_mode(p, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(p, CW - 28);
+    lv_obj_align(p, LV_ALIGN_TOP_LEFT, 0, 0);
+    bottom_pair(btn_ghost(scr, "Cancel", sk_card_confirm_cancel_cb, nullptr, TEXT),
+                btn_primary(scr, "Send PIN", sk_card_confirm_ok_cb));
     show(scr);
 }
 
@@ -6278,7 +6405,7 @@ static void build_sk_load_list() {
     lv_obj_t *list = scroll_area(scr, BAR + 2);
     lv_obj_set_style_pad_bottom(list, M - 4, 0);
     if (sk_mnemonic_count == 0) {
-        lv_obj_align(para(list, "No mnemonic backups on the card."), LV_ALIGN_TOP_MID, 0, 20);
+        lv_obj_align(para(list, "No masterseed backups on the card."), LV_ALIGN_TOP_MID, 0, 20);
         show(scr);
         return;
     }
@@ -6887,15 +7014,13 @@ static void analyze_render() {
     analyze_text(col, analyze_res.uname_a[0] ? analyze_res.uname_a : "unavailable", &inter_15, TEXT_2);
     analyze_text(col, "Fingerprints below are for reference only. Recovery/Boot fingerprint should match the one in firmware manifest. Device fingerprint (also shown during Power off) is an aggregate of all fingerprints and represents complete state of the device.",
                  &inter_15, TEXT_3);
-    if (!analyze_res.ok)
-        analyze_text(col, "Measurement incomplete: some partitions could not be read.",
+    if (!analyze_res.ok) {
+        analyze_text(col, "Measurement incomplete: the partition table or a measured partition failed validation.",
                      &inter_15, RED);
+        return;
+    }
     analyze_hash(col, "Device fingerprint", analyze_res.global_sha);
     analyze_hash(col, "Recovery (logical)", analyze_res.recovery_logical_sha);
-    analyze_hash(col, "Boot (logical)", analyze_res.boot_logical_sha);
-    analyze_hash(col, "Bootloader chain", analyze_res.bootloader_chain_sha);
-    analyze_hash(col, "Bootloader (aboot)", analyze_res.aboot_sha);
-    analyze_hash(col, "GPT (primary+backup)", analyze_res.gpt_sha);
 }
 
 static void analyze_poll_cb(lv_timer_t *) {
@@ -7232,7 +7357,8 @@ void ui_goto(UiScreen s) {
     // A card session lives only inside its SeedKeeper result/list screens; a
     // new PIN screen or any normal screen closes and scrubs it.
     bool sk_keep = s == UI_SK_BUSY || s == UI_SK_LOAD_LIST || s == UI_SK_SECRETS ||
-                   s == UI_SK_SECRET || s == UI_SK_ERROR || s == UI_SK_TEXT;
+                   s == UI_SK_SECRET || s == UI_SK_ERROR || s == UI_SK_TEXT ||
+                   s == UI_SK_CARD_CONFIRM;
     if (!sk_keep)
         sk_card_ui_close();
     if (ui_current() == UI_PAGE_REVIEW) page_review_y = lv_obj_get_scroll_y(page_review_list);
@@ -7263,7 +7389,8 @@ void ui_goto(UiScreen s) {
                    s == UI_SETTINGS_SESSION || s == UI_ABOUT ||
                    s == UI_SK_BUSY || s == UI_SK_ERROR || s == UI_SK_TEXT ||
                    s == UI_SK_LOAD_LIST || s == UI_SK_LABEL || s == UI_SK_HUB ||
-                   s == UI_SK_SECRETS || s == UI_SK_SECRET;
+                   s == UI_SK_SECRETS || s == UI_SK_SECRET ||
+                   s == UI_SK_CARD_CONFIRM;
     bool no_seed_yet = s == UI_HOME || s == UI_UPDATE || s == UI_SCAN_SEED || seed_entry_screen(s);
     if (!neutral) {
         if (!no_seed_yet && !backup_screen(s) && !wallet_has_seed()) s = UI_HOME;
@@ -7330,6 +7457,7 @@ void ui_goto(UiScreen s) {
         case UI_SETTINGS_SCREENSAVER: build_settings_saver(); break;
         case UI_SETTINGS_SESSION: build_settings_session(); break;
         case UI_ABOUT: build_about(); break;
+        case UI_SK_CARD_CONFIRM: build_sk_card_confirm(); break;
     }
     apply_backlight();
     loading_hide();   // after the build: Seed ready's PBKDF2 would otherwise count as the cover's fade time

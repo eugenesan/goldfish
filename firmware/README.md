@@ -268,9 +268,9 @@ the passphrase is never part of a backup. Characters outside ASCII and a
 passphrase QR aren't supported.
 
 New seed makes a 12-word seed (Seed words 12 | 24 in the menu under the three dots for 24;
-12 again when opened from Home) and its backup. Seed ready offers Use it, which
-loads it, or Enter words, which drops it and types it in again from what you
-wrote, which tests the backup. The device has no RNG of any kind, not even in tests: every bit
+12 again when opened from Home) and its backup. Seed ready offers Test backup, which
+drops it and types it in again from what you wrote, or Use now, which loads it
+untested. Both ask first. The device has no RNG of any kind, not even in tests: every bit
 comes from the user and can be re-checked offline.
 
 - A dice, coin or number key keeps its pressed colour for half a second after
@@ -309,19 +309,17 @@ without repeated neighbours, every one with face counts 9, 9, 8, 8, 8, 8, and
 98% of coin flips never run longer than two.
 
 Then an offline warning (its Discard asks before the new seed is forgotten), the words to write down on one scrolling list ("Written down" works once
-it has been scrolled to its end), and the fingerprint to write on the backup ("Seed ready" only shows with it). Use it loads the seed (-> Wallet); Enter words
-wipes it and opens Enter words at the seed's length (12 or 24), so the seed is loaded from what you wrote, which checks the backup.
+it has been scrolled to its end), and the fingerprint to write on the backup ("Seed ready" only shows with it). Test backup
+wipes it and opens Enter words at the seed's length (12 or 24), so the seed is loaded from what you wrote, which checks the backup; since the seed is forgotten there, it asks first ("Wrote it all down?"). Use now loads the seed (-> Wallet) without that check, so it asks too ("Use without testing?": a mistake in the backup could lose the funds).
 
 Back up lists the ways to copy a seed off the device: Words, SeedQR,
-Word numbers and Hole punch. It is in Wallet options, for whatever seed is loaded, and on Seed ready
-for a seed just made ("More ways to back up"; the seed still isn't loaded, and
-leaving the menu comes back to Seed ready). Each way starts with the offline
+Word numbers and Hole punch. It is in Wallet options, for whatever seed is loaded; Seed ready
+says so for a seed just made. Each way starts with the offline
 warning.
 
 Words is the same list of words a new seed shows, for paper or for letter
 stamps on metal (the first four letters of a word are enough to type it back
-in); "Written down" goes back to Wallet options, or to Seed ready for a seed
-just made.
+in); "Written down" goes back to Wallet options.
 
 Word numbers shows every word as its place in the BIP-39 word list, counted from 1
 (`abandon` is 0001, `zoo` is 2048) and always four digits, with the word beside
@@ -690,8 +688,8 @@ before finalizing the transaction. Coins are made up; nothing is broadcast.
 
 - Back up (`test_backup.py`): the SeedQR card copied and checked, with a
   wrong card refused; the words, in order; word numbers against embit's word list; the hole punch
-  pages and every washer's word, digits and place; and the same
-  menu from Seed ready for a seed just made, coming back to Seed ready
+  pages and every washer's word, digits and place; and Seed ready
+  pointing to that menu for a seed just made
 - Single-sig: a new seed from dice rolls, its words typed back in, the wallet
   linked from the xpub QR, a receive address verified, a transaction with
   change reviewed and signed; the same transaction signed twice giving the same bytes, embit's, all low R; a 24-word seed typed in; a seed typed by word numbers; SeedQR Standard and Compact;

@@ -27,7 +27,12 @@ def words_menu(dev):
 
 
 def load_by_words(dev, mnemonic):
-    dev.tap("Enter words")
+    """From Home, or from a new seed's Seed ready (its Test backup asks, then opens Enter words)."""
+    if "Test backup" in dev.texts():
+        dev.tap("Test backup")
+        dev.tap("Continue")
+    else:
+        dev.tap("Enter words")
     if len(mnemonic.split()) == 24:
         words_menu(dev)
         dev.tap("24")              # Seed words 12 | 24

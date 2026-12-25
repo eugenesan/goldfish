@@ -39,10 +39,9 @@
 //        my backup" once there are 12/24 words with a valid checksum -> Wallet
 //   Home -> New seed (12 words; Seed words 12 | 24 in the three dots' menu) -> dice rolls | coin flips | draw words + coins for the last
 //        -> (rolls or flips look made up? start over, or "I really rolled these")
-//        -> offline warning -> write down the words -> Seed ready: Use it (-> Wallet) |
-//        Enter words (types it in again from the backup, which tests it)
-//        Seed ready -> More ways to back up: the same menu as in Wallet options, for the new seed
-//   Wallet options (or Seed ready) -> Back up -> Words -> the words on one list, as after New seed
+//        -> offline warning -> write down the words -> Seed ready: Test backup (asks: all written down?
+//        -> Enter words: types it in again from the backup, which tests it) | Use now (asks: the backup is untested -> Wallet)
+//   Wallet options -> Back up -> Words -> the words on one list, as after New seed
 //        -> SeedQR -> a QR card: whole SeedQR, each block,
 //        optional card check
 //        -> Word numbers -> each word's place in the BIP-39 word list (1 to 2048), for metal
@@ -87,7 +86,7 @@ enum UiScreen {
     UI_BACKUP_NUMBERS,   // each word's place in the BIP-39 word list, 1 to 2048
     UI_BACKUP_PUNCH_INTRO, // hole punch: what it takes and how it works, five pages
     UI_BACKUP_PUNCH,     // hole punch: one side of one washer, as dots
-    UI_SEED_READY,       // end of New seed: fingerprint, Use it or Enter words (a child: Use it or Done)
+    UI_SEED_READY,       // end of New seed: fingerprint, Test backup or Use now (a child: Use it or Done)
     UI_CHILD_INDEX,      // BIP-85 child seed: child number keypad, 12 words
     UI_CHILD_READY,      // the child's fingerprint: Use it, or Export
     UI_CHILD_EXPORT,     // where the child goes: Words, Phone wallet, Signing device
@@ -149,8 +148,13 @@ void ui_backup_next();         // "Next part"
 const uint8_t *ui_backup_qr();
 // "OK" on the child number screen: derive the BIP-85 child, show Child #n.
 void ui_child_seed(uint32_t index);
-// "Use it" on Child #n or on Seed ready: load the child (in place of the seed) or the new seed.
+// "Use it" on Child #n or on a child's Seed ready: load the child (in place of the seed).
+// "Use now" on a new seed's Seed ready: ask before loading it, since its backup is untested
+// (ui_confirm(true) then loads it).
 void ui_seed_use();
+// "Test backup" on a new seed's Seed ready: ask whether all of it was written down
+// (ui_confirm(true) then forgets the seed and opens Enter words).
+void ui_seed_test();
 // A row of Export child #n: the warning, then the child's QR or its words.
 enum ChildExport { CHILD_WORDS, CHILD_PHONE, CHILD_DEVICE };
 void ui_child_export(ChildExport how);

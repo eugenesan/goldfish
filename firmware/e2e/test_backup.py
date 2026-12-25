@@ -1,8 +1,7 @@
 """Back up: the ways to copy a seed off the signer, from Wallet options for
-the loaded seed and from Seed ready for one just made. Words is the list a
-new seed shows; SeedQR is the card
-flow with its optional check; Word numbers is each word's place in the BIP-39
-list.
+the loaded seed. Words is the list a new seed shows; SeedQR is the card flow
+with its optional check; Word numbers is each word's place in the BIP-39
+list. Seed ready, for a seed just made, only says where the menu is.
 
 All seeds here are public test seeds. Never real funds.
 """
@@ -123,56 +122,20 @@ def test_backup_as_word_numbers(dev):
     assert dev.screen == "WALLET_OPTIONS"
 
 
-def test_new_seed_backs_up_from_seed_ready(dev):
-    """Seed ready opens the same Back up menu, for the seed just made. It
-    isn't loaded yet: Cancel, Back, Done and Written down all come back to Seed ready with
-    the same fingerprint, and Use it still loads it."""
+def test_seed_ready_points_to_options_for_other_backups(dev):
+    """Seed ready has no way into the Back up menu: it says where the other
+    ways are, and they are there once the seed is loaded."""
     words = new_seed_ready(dev)
-    fingerprint = Seed(" ".join(words)).fingerprint
-    assert fingerprint_on_screen(dev) == fingerprint
-    dev.tap("More ways to back up")
-    assert dev.screen == "BACKUP_OPTIONS"
-    dev.tap("Word numbers")
-    dev.tap("Cancel")
-    assert dev.screen == "BACKUP_OPTIONS"
+    assert "More ways to back up" not in dev.texts()
+    assert "Other backup options are available after loading" in dev.text()
+    dev.tap("Use now")
+    use = [w for w in dev.widgets() if w.kind == "label" and w.text == "Use now"][-1]   # the question's own, on top
+    dev._tap(use)
+    dev.tap("Wallet options")
+    dev.tap("Back up")
     dev.tap("Word numbers")
     dev.tap("I understand")
     assert shown_numbers(dev) == numbers(words), dev.text()
-    dev.tap("Done")
-    assert "Seed ready" in dev.text() and fingerprint_on_screen(dev) == fingerprint
-    dev.tap("More ways to back up")
-    dev.tap("Words")
-    dev.tap("I understand")
-    for _ in range(3):
-        dev.scroll_down()
-        dev.wait(500)
-    dev.tap("Written down")
-    assert "Seed ready" in dev.text() and fingerprint_on_screen(dev) == fingerprint
-    dev.tap("More ways to back up")
-    dev.back()
-    assert "Seed ready" in dev.text()
-    dev.tap("Use it")
-    assert dev.screen == "WALLET" and fingerprint_on_screen(dev) == fingerprint
-
-
-def test_new_seed_card_check_returns_to_seed_ready(dev):
-    """The SeedQR card of a seed just made, checked: back to Seed ready, since
-    it isn't loaded yet."""
-    words = new_seed_ready(dev)
-    dev.tap("More ways to back up")
-    dev.tap("SeedQR")
-    dev.tap("I understand")
-    card = dev.read_qr(raw=True)
-    assert card == seedqr(" ".join(words), compact=True)
-    dev.tap("Start copying")
-    while "Check card" not in dev.texts():
-        dev.tap("Next")
-    dev.tap("Check card")
-    dev.scan(seedqr(STRANGER.mnemonic, compact=True))
-    assert dev.screen == "BACKUP_SCAN"
-    dev.scan(card)
-    assert "Seed ready" in dev.text()
-    assert fingerprint_on_screen(dev) == Seed(" ".join(words)).fingerprint
 
 
 def test_backup_as_hole_punch(dev):

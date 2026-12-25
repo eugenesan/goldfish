@@ -80,7 +80,7 @@ def test_battery_indicator_and_poweroff_warning(dev):
     assert "WARNING" in dev.text() and "warm boot" in dev.text()
     assert "Battery: 42%" in dev.text()
     assert "Details: About page" in dev.text()
-    assert "reboot to wipe memory" in dev.text()
+    assert "Blinking light after restart" in dev.text()
     dev.tap("Cancel")
     assert dev.screen == "HOME_MENU"
     dev.tap("About")

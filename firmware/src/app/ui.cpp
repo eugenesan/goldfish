@@ -5587,7 +5587,7 @@ static void build_power_off() {
     lv_label_set_long_mode(power_fp_label, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(power_fp_label, CW);
     text(col, "Details: About page", &inter_13, TEXT_3);
-    lv_obj_t *note = para(col, "Note: This device will reboot to wipe memory before powering down.");
+    lv_obj_t *note = para(col, "Blinking light after restart prior to power off indicates extra memory wipe");
     (void)note;
 
     bottom_pair(btn_ghost(scr, "Cancel", power_off_cancel_cb, nullptr, TEXT),

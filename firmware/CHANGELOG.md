@@ -13,6 +13,47 @@ Written once per release, not per PR: draft the section from
 (`changelog/index.html`), keep only what a user would notice, and merge it in a
 small release PR before pushing the tag.
 
+## v0.6.0 · 25 December 2026
+
+Back up a seed for steel, 24-word seeds, a keyboard on its side, multisig from
+Coldcard's setup file, and a scanner that shows what the camera sees.
+
+- **Back up** in Options opens a menu: **SeedQR**, **Word numbers** (each
+  word as its number, 0001 to 2048) and **Hole punch**, which draws every
+  steel washer's dots for a center punch.
+- **Enter words** takes a word by its number: **Type by 123** in the menu at
+  the top right, then four digits offer the word. That reads a steel backup
+  back with Goldfish alone.
+- **24-word seeds**: the same menu on New seed and Enter words has **Seed
+  words 12 | 24**. A new one takes 99 dice rolls or 256 coin flips, and Enter
+  words switches at any word without losing what you typed.
+- **Typing words and passphrases** works in landscape: **Turn screen** in the
+  menu turns Enter words or Passphrase on its side, with keys about a third
+  wider. What you typed stays.
+- **A new seed** ends with two buttons on Seed ready: **Test backup**, to
+  type the words back in from what you wrote, and **Use now**, to load it
+  without that test. Both ask first. Back during dice rolls or coin flips
+  asks before dropping them.
+- **Multisig** also loads from the setup file Coldcard made, which other
+  wallet apps export too, as plain text or an animated QR, with the same
+  checks as a descriptor. The wallet's screen shows the first address on
+  top.
+- **Scanning** outlines the QR code the camera sees, amber while it can't be
+  read and green once it is, and says "Can't read this QR yet" when it stays
+  amber.
+- **Scan seed** photographs written words only after you tap the shutter and
+  hold still, and a stray mark or a row number no longer moves the words out
+  of their places.
+- **Slide to sign** takes a slide: a tap at its right end no longer signs.
+- **Signed**: in full screen, zoom the QR out for finer squares or in for
+  larger ones, to suit your webcam.
+- **Your public key**, on Connect wallet and Multisig's Show public key, is
+  written as a plain `xpub` (`tpub` on testnet) with its fingerprint and
+  path. It is the same key.
+- **Checking a release**: this one is built in a pinned Docker image, and
+  [REPRODUCIBLE.md](https://github.com/getAlby/goldfish/blob/master/REPRODUCIBLE.md)
+  has you build it in the same image and compare the hash.
+
 ## v0.5.2 · 12 December 2026
 
 Dove can update Goldfish again. The firmware is the same as v0.5.1.

@@ -333,7 +333,7 @@ def test_other_sighash_says_so(dev):
     dev.tap("Scan QR")
     dev.scan_animated(psbt_parts(psbt))
     assert dev.screen == "PSBT_ERROR", dev.text()
-    assert "sighash other than ALL" in dev.text()
+    assert "unsupported sighash" in dev.text() and "UNIFIED|ALL" in dev.text()
 
 
 def test_payment_without_address_is_refused(dev):

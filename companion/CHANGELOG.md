@@ -13,6 +13,41 @@ Written once per release, not per PR: draft the section from
 (`changelog/index.html`), keep only what a user would notice, and merge it in a
 small release PR before pushing the tag.
 
+## 0.5.0 · 25 December 2026
+
+Freeze coins, open any payment for its details, an Electrum server that
+keeps Dove up to date by itself, and a fix for Mac cameras that didn't open.
+
+- **Scanning on a Mac** works with more cameras: with some, Dove said "The
+  camera didn't open" as soon as you tapped **Scan QR**. Those cameras open
+  now.
+- **Coins in Send** can be frozen, so Dove never spends them. A tiny coin
+  someone else sends to an address you've used is marked as a possible dust
+  attack and frozen for you, and Send refuses an address made to look like
+  one from your history.
+- **A payment's details** open from its row in Activity: amount, label,
+  status, fee, the coins it spent and where it paid, with **Show diagram**
+  for the flow from inputs to outputs. A pending payment you sent from
+  Dove has **Speed up** there too.
+- **Your own Electrum server** keeps Dove up to date by itself: Dove stays
+  connected, and a payment shows within seconds of reaching the server.
+  After the first refresh, one asks only about what changed, so it takes
+  seconds instead of minutes. If the connection drops, **Refresh** connects
+  again.
+- **Finding payments** names the server behind **Public server**, and **My
+  own node** is now **Other server**, for any server you enter. Payments you
+  broadcast go through that server, unless you turn on **Skip this server
+  when sending**.
+- **Wallet details** open from the fingerprint at the top: the path, the
+  first address and the public key, to copy or check against Goldfish. They
+  have a **Quantum check** too: it says how much sits on addresses you have
+  already spent from, whose public key is on the chain, with **Move to a
+  fresh address**.
+- **Your own node**: Dove asks it for the encrypted v2 connection first, and
+  an RBitcoin node works over its RPC with `bitcoind://host:port?token=HEX`.
+- **Linking the same key again** as an `xpub`, the way Goldfish now shows
+  it, keeps the wallet's labels and goes on from its last receive address.
+
 ## 0.4.0 · 18 December 2026
 
 Labels for your payments, pick your webcam, pay from a QR code, and set up a

@@ -4255,10 +4255,13 @@ static void fee_warning(char *out, size_t cap, uint64_t send) {
 
 static void build_psbt_overview() {
     lv_obj_t *scr = screen();
+    const bool uni = review.has_unified;
     if (review.ms_m) {   // from the multisig wallet: "2 OF 3"
         char ms[16];
         snprintf(ms, sizeof(ms), "%d OF %d", review.ms_m, review.ms_n);
         topbar(scr, "Review", discard_psbt_cb, ms, ACCENT, ACCENT_DIM);
+    } else if (uni) {
+        topbar(scr, "Review", discard_psbt_cb, "UNIFIED|ALL", ACCENT, ACCENT_DIM);
     } else {
         topbar(scr, "Review", discard_psbt_cb);
     }
@@ -4280,12 +4283,22 @@ static void build_psbt_overview() {
     // Amber if some of it is far down its list: its address screen says why.
     bool far_change = false;
     for (int i = 0; i < review.n_outputs; i++) far_change = far_change || (review.outputs[i].is_change && review.outputs[i].far);
-    const KvRow rows[] = {
-        {nrec == 1 ? "Recipient" : "Recipients", rec, TEXT, false},
-        {"Fee", fee, fee_color(TEXT), true},
-        {"Change", review.change ? chg : "None", review.change ? (far_change ? AMBER : GREEN) : TEXT_3, true},
-    };
-    kv_card(scroll_area(scr, BAR + 92), rows, 3);
+    KvRow rows[4];
+    int nrows = 0;
+    rows[nrows++] = {nrec == 1 ? "Recipient" : "Recipients", rec, TEXT, false};
+    if (uni) rows[nrows++] = {"Sighash", "UNIFIED|ALL", ACCENT, true};
+    rows[nrows++] = {"Fee", fee, fee_color(TEXT), true};
+    rows[nrows++] = {"Change", review.change ? chg : "None", review.change ? (far_change ? AMBER : GREEN) : TEXT_3, true};
+    lv_obj_t *area = scroll_area(scr, BAR + 92);
+    lv_obj_t *kvc = kv_card(area, rows, nrows);
+    if (uni) {
+        lv_obj_t *w = text(area,
+                           "This transaction uses Unified SIGHASH (0x21) and is valid only on XBT (Bitcoin on Blake2b). Sign only if that is your intention.",
+                           &inter_13, AMBER, LV_TEXT_ALIGN_LEFT);
+        lv_label_set_long_mode(w, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(w, CW);
+        lv_obj_align_to(w, kvc, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 10);
+    }
 
     out_index = 0;
     place_bottom(btn_primary(scr, "Check addresses", go_cb, GO(UI_PSBT_OUTPUT)));

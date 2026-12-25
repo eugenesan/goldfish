@@ -324,6 +324,31 @@ def test_too_many_outputs_says_so(dev):
     assert "over 16 outputs" in dev.text()
 
 
+def test_unified_sighash_review_and_sign(dev):
+    """UNIFIED|ALL (0x21) shows its topbar chip, Sighash row and XBT-only
+    warning on Review, and keeps the ordinary footer on Confirm; the signed
+    input carries the 0x21 sighash byte."""
+    wallet = linked_wallet(dev)
+    psbt = wallet.create_psbt([wallet.fund(0, 50_000)], [(wallet.address(4), 40_000)], fee=500, change_index=0)
+    psbt.inputs[0].sighash_type = 0x21
+    dev.tap("Scan QR")
+    dev.scan(psbt.to_base64())
+    assert dev.screen == "PSBT_OVERVIEW", dev.text()
+    assert "UNIFIED|ALL" in dev.text()
+    assert ("This transaction uses Unified SIGHASH (0x21) and is valid only on XBT "
+            "(Bitcoin on Blake2b). Sign only if that is your intention.") in dev.text()
+    top = [w for w in dev.widgets() if w.kind == "label" and w.y1 < 48]
+    title = next(w for w in top if w.text == "Review")
+    chip = next(w for w in top if w.text == "UNIFIED|ALL")
+    assert title.x2 < chip.x1, (title, chip)   # the pill must not cover the title
+    signed, seen = review_and_sign(dev)
+    assert "UNIFIED|ALL" in seen[0]
+    assert "This only signs. Your wallet sends it." in seen[-1]
+    assert "XBT" not in seen[-1] and "UNIFIED (0x21)" not in seen[-1]
+    sig = next(iter(signed.inputs[0].partial_sigs.values()))
+    assert sig[-1] == 0x21
+
+
 def test_other_sighash_says_so(dev):
     """SIGHASH_NONE would leave the outputs unsigned: refused, and the screen
     names the sighash instead of "native SegWit only"."""

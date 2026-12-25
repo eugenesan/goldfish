@@ -5978,12 +5978,20 @@ static void sk_work_fn(uint32_t gen) {
             sk_result_fail(err, UI_SK_HUB);
             return;
         }
-        char w1[32], w2[32], w3[32], w4[32], hex[17];
+        char w1[32], w2[32], w3[32], w4[32], hex[17], sha[65];
         sk_card_fingerprint_words(fp, w1, sizeof(w1), w2, sizeof(w2), w3, sizeof(w3), w4, sizeof(w4), hex);
+        {
+            static const char hx[] = "0123456789abcdef";
+            for (int i = 0; i < 32; i++) {
+                sha[2 * i] = hx[fp[i] >> 4];
+                sha[2 * i + 1] = hx[fp[i] & 15];
+            }
+            sha[64] = 0;
+        }
         snprintf(sk_text_title, sizeof(sk_text_title), "Card");
         snprintf(sk_text_body, sizeof(sk_text_body),
-                 "%sCard fingerprint:\n%s %s %s %s\n\nCard ID:\n%s\n\nCheck the words match the card in your hand.",
-                 is_new ? "NEW CARD\n" : "", w1, w2, w3, w4, hex);
+                 "%sCard fingerprint:\n%s %s %s %s\n\nCard ID:\n%s\n\nSHA256:\n%s\n\nCheck the words match the card in your hand.",
+                 is_new ? "NEW CARD\n" : "", w1, w2, w3, w4, hex, sha);
         sk_text_back_screen = UI_SK_HUB;
         sk_result_goto(UI_SK_TEXT);
         return;
@@ -6883,8 +6891,9 @@ static void analyze_render() {
         analyze_text(col, "Measurement incomplete: some partitions could not be read.",
                      &inter_15, RED);
     analyze_hash(col, "Device fingerprint", analyze_res.global_sha);
+    analyze_hash(col, "Bootloader chain", analyze_res.bootloader_chain_sha);
     analyze_hash(col, "Bootloader (aboot)", analyze_res.aboot_sha);
-    analyze_hash(col, "GPT (primary)", analyze_res.gpt_sha);
+    analyze_hash(col, "GPT (primary+backup)", analyze_res.gpt_sha);
     analyze_hash(col, "Recovery (logical)", analyze_res.recovery_logical_sha);
     analyze_hash(col, "Boot (logical)", analyze_res.boot_logical_sha);
 }

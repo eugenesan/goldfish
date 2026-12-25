@@ -356,7 +356,9 @@ them printed. Scanning the finished card checks it.
 Child seed derives a [BIP-85](https://github.com/bitcoin/bips/blob/master/bip-0085.mediawiki)
 child of the loaded seed (BIP39, English, 12 words, child number 0 to
 2147483647) and shows its fingerprint. The same seed and number always give the
-same child, so signing with it needs no words written down: Use it loads the
+same child, so signing with it needs no words written down (with a passphrase
+on, the child comes from the seed with its passphrase, and the screen says
+so): Use it loads the
 child in place of the seed, and Wallet shows a CHILD #n chip. The seed, its
 passphrase and its multisig wallet are gone from RAM until the seed is loaded
 again. Export hands the child to another wallet instead, from a list: Words
@@ -706,7 +708,8 @@ before finalizing the transaction. Coins are made up; nothing is broadcast.
   derives from the same words and passphrase, and removed again; Enter words
   and Passphrase turned on their side and back, the letters kept, loading the
   same wallet; a BIP-85
-  child from the keypad signing with Use it, and its Export: the Standard and
+  child from the keypad signing with Use it (with a passphrase on, the child
+  of seed plus passphrase, and both child screens name the passphrase), and its Export: the Standard and
   Compact SeedQRs read off the screen give embit's child, Cancel on the warning
   goes back to the list, and Words shows the same words; the largest
   transactions the heap signs (60 inputs; 16 outputs), and 70 inputs refused as too big while signing

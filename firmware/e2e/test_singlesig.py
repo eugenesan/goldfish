@@ -1045,6 +1045,43 @@ def test_child_seed_export(dev):
     assert fingerprint_on_screen(dev) == child.fingerprint
 
 
+def test_child_seed_with_a_passphrase_names_it(dev):
+    """With a passphrase on, the child comes from the seed with its passphrase,
+    so both child screens name the passphrase as part of making it again."""
+    load_by_words(dev, MNEMONIC)
+    dev.tap("Wallet options")
+    dev.scroll_down()
+    dev.tap("Child seed")
+    dev.tap("3")
+    dev.tap("OK")
+    assert "Your seed and #3 make this child again." in dev.text()
+    dev.back()
+    dev.back()
+    dev.tap("Passphrase")
+    dev.key("ABC")
+    for letter in "TREZOR":
+        dev.key(letter)
+    dev.key("OK")
+    dev.tap("Use")
+    dev.tap("Wallet options")
+    dev.scroll_down()
+    dev.tap("Child seed")
+    dev.tap("3")
+    dev.tap("OK")
+    child = Seed(bip85.derive_mnemonic(Seed(MNEMONIC, "TREZOR").root, 12, 3))
+    dev.wait(500)
+    assert fingerprint_on_screen(dev) == child.fingerprint
+    assert "Your seed, passphrase and #3 make this child again." in dev.text()
+    dev.tap("Export")
+    dev.tap("Words")
+    dev.tap("I understand")
+    for _ in range(3):
+        dev.scroll_down()
+        dev.wait(500)
+    dev.tap("Written down")
+    assert "It needs your passphrase too." in dev.text()
+
+
 def test_passphrase_gives_its_own_wallet(dev):
     """A BIP-39 passphrase typed on the signer gives the wallet any other
     BIP-39 wallet derives from the same words and passphrase, signs for it,

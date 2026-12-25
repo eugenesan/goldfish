@@ -4014,7 +4014,8 @@ static void build_seed_ready() {
     lv_obj_align(text(scr, title, &rethink_24, TEXT), LV_ALIGN_TOP_MID, 0, 92 - up);
     lv_obj_align(fingerprint_pill(scr, spaced), LV_ALIGN_TOP_MID, 0, 136 - up);
     char note[128];
-    if (child_seed) snprintf(note, sizeof(note), "Note #%s and this fingerprint with your main seed's backup.", child_num);
+    if (child_seed) snprintf(note, sizeof(note), wallet_has_passphrase() ? "Note #%s and this fingerprint with your main seed's backup. It needs your passphrase too."
+                                                                         : "Note #%s and this fingerprint with your main seed's backup.", child_num);
     else snprintf(note, sizeof(note), "Write this fingerprint on your backup. Use it now, or enter your words to test your backup.");
     lv_obj_align(para(scr, note, &inter_13, TEXT_3), LV_ALIGN_TOP_MID, 0, 180 - up);
     if (child_seed) bottom_pair(btn_ghost(scr, "Done", to_home_cb, nullptr, TEXT), btn_primary(scr, "Use it", seed_use_cb));
@@ -4100,10 +4101,13 @@ static void build_child_ready() {
     topbar(scr, title, go_cb_child_index);
     lv_obj_align(fingerprint_pill(scr, spaced), LV_ALIGN_TOP_MID, 0, BAR + 28);
     char note[96];
-    snprintf(note, sizeof(note), "Your seed and #%s make this child again. No words to write down.", child_num);
-    lv_obj_align(para(scr, note, &inter_13, TEXT_2), LV_ALIGN_TOP_MID, 0, BAR + 84);
-    lv_obj_align(para(scr, "Use it replaces your seed. To go back, load your seed again.", &inter_13, TEXT_3),
-                 LV_ALIGN_TOP_MID, 0, BAR + 136);
+    snprintf(note, sizeof(note), wallet_has_passphrase() ? "Your seed, passphrase and #%s make this child again. No words to write down."
+                                                         : "Your seed and #%s make this child again. No words to write down.", child_num);
+    lv_obj_t *made = para(scr, note, &inter_13, TEXT_2);   // three lines with a passphrase: the next one follows it
+    lv_obj_align(made, LV_ALIGN_TOP_MID, 0, BAR + 84);
+    lv_obj_update_layout(made);
+    lv_obj_align_to(para(scr, "Use it replaces your seed. To go back, load your seed again.", &inter_13, TEXT_3),
+                    made, LV_ALIGN_OUT_BOTTOM_MID, 0, 18);
     bottom_pair(btn_ghost(scr, "Export", go_cb, GO(UI_CHILD_EXPORT), TEXT), btn_primary(scr, "Use it", seed_use_cb));
     show(scr);
 }

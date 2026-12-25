@@ -53,7 +53,11 @@ static uint8_t loaded_child_fp[4];
 static int brightness = 50;
 // RAM-only settings (stateless: reset on boot/power off).
 static uint32_t saver_idle_ms = 60000;       // screensaver after 1 min; closes camera pages first
+#ifdef GOLDFISH_BARE_SHELL
+static uint32_t session_timeout_ms = 0; // dev builds: off (long grab/debug sessions must not self-power-off)
+#else
 static uint32_t session_timeout_ms = 300000; // auto power-off after 5 min inactivity
+#endif
 
 // LVGL frees without wiping, so its pool keeps what screens held: a label's
 // copy of a word read from a written backup, the draw tasks that drew a

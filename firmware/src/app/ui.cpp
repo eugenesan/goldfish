@@ -590,7 +590,11 @@ static bool looks_like_psbt(const QrPayload &p) {
            (p.len >= 5 && memcmp(p.data, "psbt\xff", 5) == 0);
 }
 
+static bool unread_said;        // the status is outline_show's "Can't read this QR yet"
+static const char *scan_prompt;   // scan_msg's line before any status
+
 static void scan_status(const char *msg, const char *sub, lv_color_t c) {
+    unread_said = false;
     if (scan_hints) lv_obj_add_flag(scan_hints, LV_OBJ_FLAG_HIDDEN);
     if (shutter) lv_obj_add_flag(shutter, LV_OBJ_FLAG_HIDDEN);
     if (hold_tip) lv_obj_add_flag(hold_tip, LV_OBJ_FLAG_HIDDEN);
@@ -683,6 +687,15 @@ static bool handle_descriptor_text(const QrPayload &p) {
     return true;
 }
 
+// How much of an animated QR has come in: the status and the bar.
+static void ur_progress_show() {
+    char m[32];
+    snprintf(m, sizeof(m), "%d%% received", ur_decoder_percent(&ur_dec));
+    scan_status(m, "Hold steady until it's done", ACCENT);
+    lv_obj_remove_flag(scan_bar, LV_OBJ_FLAG_HIDDEN);
+    lv_bar_set_value(scan_bar, ur_decoder_percent(&ur_dec), LV_ANIM_ON);
+}
+
 // A UR part: a transaction or a multisig descriptor.
 static void handle_ur(QrPayload &p) {
     const uint8_t *payload; size_t plen;
@@ -695,11 +708,7 @@ static void handle_ur(QrPayload &p) {
         if (m != MS_NOT_DESCRIPTOR) descriptor_result(m);
         else scan_status("Nothing to sign or verify", "Show a transaction or an address", AMBER);
     } else if (r == UR_PROGRESS) {
-        char m[32];
-        snprintf(m, sizeof(m), "%d%% received", ur_decoder_percent(&ur_dec));
-        scan_status(m, "Hold steady until it's done", ACCENT);
-        lv_obj_remove_flag(scan_bar, LV_OBJ_FLAG_HIDDEN);
-        lv_bar_set_value(scan_bar, ur_decoder_percent(&ur_dec), LV_ANIM_ON);
+        ur_progress_show();
     } else if (r == UR_WRONG_TYPE) {
         scan_status("Nothing to sign or verify", "Show a transaction or an address", AMBER);
     } else if (r == UR_TOO_BIG && starts_with_ci(p, "ur:crypto-psbt")) {
@@ -765,6 +774,7 @@ static bool cam_err;   // the scan screen is showing platform_camera_error()
 #define SHUTTER 64
 // Scan seed's shutter in place of a status, and the tip over the picture (none: hidden)
 static void shutter_show(const char *tip) {
+    unread_said = false;   // the status it takes the place of
     lv_obj_add_flag(scan_msg, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(scan_sub, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(shutter, LV_OBJ_FLAG_HIDDEN);
@@ -828,6 +838,7 @@ static void armed_tick() {
 }
 
 
+static void outline_show(bool read, int w, int h);
 static void scan_tick(lv_timer_t *) {
     if (ask_scrim) return;   // a question over the scanner: wait for the answer
     int w, h;
@@ -852,6 +863,7 @@ static void scan_tick(lv_timer_t *) {
     uint32_t t = lv_tick_get();
     bool found = qrscan_frame(frame, &p);
     uint32_t dt = lv_tick_elaps(t);
+    outline_show(found, w, h);
     st_frames++;
     st_codes += found;
     st_ms += dt;
@@ -899,6 +911,66 @@ static void scan_back_cb(lv_event_t *) {
             : ms_scan ? UI_MULTISIG_OPTIONS : UI_WALLET);
 }
 
+// The QR the camera sees, outlined on the preview where it is, as in Dove's
+// scanner: amber while it can't be read yet (too far, blurred, moving), green
+// once it was read. The camera gives a few frames a second and a code comes
+// and goes between them, so the outline (and its green) is kept
+// OUTLINE_HOLD_MS past the last frame that had it. A code seen for UNREAD_MS
+// without a read gets a status under the picture that says so and what to
+// do; it goes when the code is read or leaves the view.
+#define OUTLINE_HOLD_MS 600
+#define UNREAD_MS 1500
+static lv_obj_t *outline;
+static lv_point_precise_t outline_pts[5];
+static bool outline_read;
+static uint32_t outline_seen, outline_read_at, unread_since;
+static bool unread_have;
+
+static void unread_clear() {
+    if (!unread_said) return;
+    unread_said = false;
+    if (scan_mode == SCAN_SEED) { shutter_show(nullptr); return; }   // the shutter again, in its place
+    // an animated QR part way in (the decoder's word: the bar can outlast it): its progress again
+    if (scan_mode == SCAN_WALLET && ur_dec.seq_len && ur_dec.found < ur_dec.seq_len) { ur_progress_show(); return; }
+    lv_label_set_text(scan_msg, scan_prompt);
+    lv_obj_set_style_text_color(scan_msg, TEXT, 0);
+    lv_label_set_text(scan_sub, "");
+    if (scan_hints && lv_obj_has_flag(scan_stats, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(scan_hints, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void outline_show(bool read, int w, int h) {
+    int xy[8];
+    if (!qrscan_outline(xy)) {
+        if (lv_tick_elaps(outline_seen) >= OUTLINE_HOLD_MS) {
+            lv_obj_add_flag(outline, LV_OBJ_FLAG_HIDDEN);
+            unread_have = false;
+            unread_clear();
+        }
+        return;
+    }
+    outline_seen = lv_tick_get();
+    if (read) {
+        unread_have = false;
+        unread_clear();   // before the read's own status, if it has one
+    } else if (!unread_have) {
+        unread_have = true;
+        unread_since = outline_seen;
+    } else if (!unread_said && lv_tick_elaps(unread_since) >= UNREAD_MS) {
+        scan_status("Can't read this QR yet", "Move closer and hold steady", AMBER);
+        unread_said = true;
+    }
+    if (read) outline_read_at = outline_seen;
+    else if (outline_read && lv_tick_elaps(outline_read_at) < OUTLINE_HOLD_MS) read = true;
+    outline_read = read;
+    lv_obj_set_style_line_color(outline, read ? GREEN : AMBER, 0);
+    for (int i = 0; i < 5; i++) {
+        outline_pts[i].x = xy[i % 4 * 2] * PREV_W / w;
+        outline_pts[i].y = xy[i % 4 * 2 + 1] * PREV_H / h;
+    }
+    lv_line_set_points(outline, outline_pts, 5);
+    lv_obj_remove_flag(outline, LV_OBJ_FLAG_HIDDEN);
+}
+
 // Viewfinder corner brackets around the target area of the preview.
 static void corners(lv_obj_t *parent, int cx, int cy, int cw, int ch) {
     const int L = 22, T = 3;
@@ -933,6 +1005,14 @@ static void preview_image(lv_obj_t *scr) {
     preview_img = lv_image_create(scr);
     lv_image_set_src(preview_img, &preview_dsc);
     lv_obj_set_pos(preview_img, 0, BAR);
+    outline = lv_line_create(scr);   // over the picture, under everything else on it
+    lv_obj_remove_flag(outline, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(outline, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(outline, 0, BAR);
+    lv_obj_set_size(outline, PREV_W, PREV_H);
+    lv_obj_set_style_line_width(outline, 3, 0);
+    lv_obj_set_style_line_rounded(outline, true, 0);
+    outline_read = unread_have = unread_said = false;
 }
 
 void ui_scan_zoom() {
@@ -998,7 +1078,7 @@ static void build_scan(ScanMode mode) {
     if (seed) corners(scr, W / 2, BAR + PREV_H / 2, PREV_H - 16, PREV_H - 16);
     else corners(scr, W / 2, BAR + PREV_H / 2, 150, 150);
 
-    scan_msg = text(scr, prompts[mode], &inter_17_semi, TEXT, LV_TEXT_ALIGN_CENTER);
+    scan_msg = text(scr, scan_prompt = prompts[mode], &inter_17_semi, TEXT, LV_TEXT_ALIGN_CENTER);
     lv_obj_align(scan_msg, LV_ALIGN_TOP_MID, 0, BAR + PREV_H + (seed ? 18 : 14));
     scan_sub = text(scr, "", &inter_13, TEXT_3, LV_TEXT_ALIGN_CENTER);
     // one line each, kept off the screen edge: status texts are written to fit, this only catches a slip
@@ -2529,6 +2609,7 @@ bool ui_page_read() {
     // The camera stays on for the sharper bands, and this screen stays up with the
     // preview frozen until Words found: about a second, the user holding still.
     if (scan_timer) { lv_timer_delete(scan_timer); scan_timer = nullptr; }
+    lv_obj_add_flag(outline, LV_OBJ_FLAG_HIDDEN);   // no more frames to take it away
     qrscan_free();   // the QR scanner's buffers: the sharp picture and the reader need the RAM
     qr_w = qr_h = 0;
     page_still = g; page_w = w; page_h = h;

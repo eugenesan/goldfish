@@ -84,6 +84,37 @@ void test_no_qr() {
     memset(frame, 128, sizeof(frame));
     TEST_ASSERT_FALSE(qrscan_frame(frame, &p));
     TEST_ASSERT_EQUAL(0, p.len);
+    int xy[8];
+    TEST_ASSERT_FALSE(qrscan_outline(xy));
+}
+
+// A code the camera sees is outlined where it is, also when it can't be read
+// (here: its middle covered).
+static void assert_outline_around_middle() {
+    int xy[8], x0 = CAM_W, x1 = 0, y0 = CAM_H, y1 = 0;
+    TEST_ASSERT_TRUE(qrscan_outline(xy));
+    for (int i = 0; i < 4; i++) {
+        x0 = xy[2 * i] < x0 ? xy[2 * i] : x0; x1 = xy[2 * i] > x1 ? xy[2 * i] : x1;
+        y0 = xy[2 * i + 1] < y0 ? xy[2 * i + 1] : y0; y1 = xy[2 * i + 1] > y1 ? xy[2 * i + 1] : y1;
+    }
+    TEST_ASSERT_TRUE(x0 >= 0 && x1 < CAM_W && y0 >= 0 && y1 < CAM_H);
+    TEST_ASSERT_TRUE(x0 < CAM_W / 2 && x1 > CAM_W / 2 && y0 < CAM_H / 2 && y1 > CAM_H / 2);
+    TEST_ASSERT_TRUE(x1 - x0 > CAM_H / 2 && y1 - y0 > CAM_H / 2);
+}
+
+void test_outline() {
+    load("sim/samples/testpsbt_height_demise_base64.png");
+    TEST_ASSERT_TRUE(qrscan_frame(frame, &p));
+    assert_outline_around_middle();
+    load("sim/samples/testpsbt_height_demise_base64.png");
+    for (int y = CAM_H * 2 / 5; y < CAM_H * 3 / 5; y++)
+        memset(frame + y * CAM_W + CAM_W * 2 / 5, 128, CAM_W / 5);
+    TEST_ASSERT_FALSE(qrscan_frame(frame, &p));
+    assert_outline_around_middle();
+    memset(frame, 128, sizeof(frame));
+    TEST_ASSERT_FALSE(qrscan_frame(frame, &p));
+    int xy[8];
+    TEST_ASSERT_FALSE(qrscan_outline(xy));
 }
 
 void test_frame_before_init() {
@@ -98,6 +129,7 @@ int main() {
     RUN_TEST(test_sample_seedqrs);
     RUN_TEST(test_psbt);
     RUN_TEST(test_no_qr);
+    RUN_TEST(test_outline);
     RUN_TEST(test_frame_before_init);
     return UNITY_END();
 }

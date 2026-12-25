@@ -393,8 +393,12 @@ static int run_shots(const char *dir) {
     setenv("SIM_CAMERA", "sim/samples/demoseed_happy_gold_fish_12word.png", 1);
     for (int i = 0; i < 100 && ui_current() == UI_SCAN_SEED; i++) pump(50);
     if (ui_current() != UI_WALLET) { fprintf(stderr, "test seed was not decoded\n"); return 1; }
-    // Two coins without their previous transactions: the fee can't be checked.
+    // A QR in view that isn't read (this one never is): outlined in amber.
     ui_goto(UI_SCAN);
+    if (!cam_show_card("sim/samples/demoseed_happy_gold_fish_12word.png", 0)) return 1;
+    pump(300); save(dir, "2b_scan_seen");
+    pump(1500); save(dir, "2b_scan_unread");   // still not read: the status says so
+    // Two coins without their previous transactions: the fee can't be checked.
     cam_show_qr(TWO_COINS_PSBT);
     for (int i = 0; i < 100 && ui_current() == UI_SCAN; i++) pump(50);
     if (ui_current() != UI_PSBT_ERROR) { fprintf(stderr, "two coins without previous transactions were not refused (screen %d)\n", ui_current()); return 1; }
@@ -668,6 +672,12 @@ static int run_shots(const char *dir) {
     if (ui_current() != UI_MULTISIG) { save(dir, "debug_descriptor_text"); fprintf(stderr, "text descriptor was not accepted (screen %d)\n", ui_current()); return 1; }
     ui_multisig_use();
     if (ui_current() != UI_SCAN) { fprintf(stderr, "Use wallet did not return to the scanner\n"); return 1; }
+    {   // a part that is read: outlined in green
+        static char part[600];
+        if (!ur_encode_part(ms_psbt, ms_psbt_len, 100, 1, part, sizeof(part))) return 1;
+        cam_show_qr(part);
+        pump(250); save(dir, "2c_scan_read");
+    }
     show_psbt();
     if (ui_current() != UI_PSBT_OVERVIEW) { fprintf(stderr, "multisig PSBT was not accepted (screen %d)\n", ui_current()); return 1; }
     pump(300); save(dir, "45_multisig_overview");

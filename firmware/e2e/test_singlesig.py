@@ -5,9 +5,11 @@ through QR codes in both directions, like with Sparrow.
 All seeds here are public test seeds. Never real funds.
 """
 import pytest
+from PIL import Image
 from embit import bip39, bip85
 from embit.psbt import PSBT
 from embit.script import Script
+from device import qr_image
 
 from flows import (address_on_screen, connect_wallet, fingerprint_on_screen, load_by_qr, load_by_words,
                    review_and_sign, type_words, verify_address, words_menu)
@@ -189,6 +191,74 @@ def test_only_a_slide_signs(dev):
     assert dev.screen == "PSBT_SIGN", dev.text()
     dev.slide()
     assert dev.screen == "PSBT_SIGNED", dev.text()
+
+
+def test_scan_qr_says_when_it_sees_a_code_it_cannot_read(dev):
+    """A QR in view that isn't read (here: its middle covered) gets a line
+    under the picture after a moment; it goes when the code leaves the view,
+    and the same code whole is then read."""
+    wallet = linked_wallet(dev)
+    dev.tap("Scan QR")
+    hint = "Transactions, addresses\nand multisig wallets"
+    assert hint in dev.texts()
+    code = qr_image(wallet.address(7))
+    covered = code.copy()
+    w, h = covered.size
+    covered.paste(128, (w * 2 // 5, h * 2 // 5, w * 3 // 5, h * 3 // 5))
+    dev.show(covered)
+    dev.wait(600)
+    assert "Can't read this QR yet" not in dev.texts()   # not at once: a code is often read on the next frame
+    dev.wait(1500)
+    assert dev.screen == "SCAN"
+    assert "Can't read this QR yet" in dev.texts() and "Move closer and hold steady" in dev.texts()
+    dev.show(Image.new("L", code.size, 128))   # an empty view (look_away gives the scanner no picture at all)
+    dev.wait(1000)
+    assert "Can't read this QR yet" not in dev.texts() and hint in dev.texts()
+    dev.show(code)
+    dev.wait(600)
+    assert dev.screen == "VERIFY_RESULT", dev.text()
+
+
+def test_unread_code_gives_the_progress_back(dev):
+    """Part way into an animated transaction, the line for a code that isn't
+    read takes the progress's place, and the progress comes back after it."""
+    wallet = linked_wallet(dev)
+    psbt = wallet.create_psbt([wallet.fund(0, 90_000)], [(stranger_address(), 10_000)], fee=500)
+    dev.tap("Scan QR")
+    part = qr_image(next(iter(psbt_parts(psbt))))
+    dev.show(part)
+    dev.wait(600)
+    progress = [t for t in dev.texts() if t.endswith("% received")]
+    assert progress, dev.text()
+    covered = part.copy()
+    w, h = covered.size
+    covered.paste(128, (w * 3 // 10, h * 3 // 10, w * 7 // 10, h * 7 // 10))   # more than its error correction mends
+    dev.show(covered)
+    dev.wait(2100)
+    assert "Can't read this QR yet" in dev.texts() and progress[0] not in dev.texts()
+    dev.show(Image.new("L", part.size, 128))
+    dev.wait(1000)
+    assert progress[0] in dev.texts() and "Hold steady until it's done" in dev.texts()
+
+
+def test_scan_seed_says_when_it_sees_a_code_it_cannot_read(dev):
+    """The same on Scan seed, where the line takes the shutter's place and
+    the shutter comes back once the code is out of view."""
+    dev.tap("Scan")
+    assert "{CAMERA}" in dev.texts()
+    code = qr_image(seedqr(MNEMONIC))
+    covered = code.copy()
+    w, h = covered.size
+    covered.paste(128, (w * 2 // 5, h * 2 // 5, w * 3 // 5, h * 3 // 5))
+    dev.show(covered)
+    dev.wait(2100)
+    assert "Can't read this QR yet" in dev.texts() and "{CAMERA}" not in dev.texts()
+    dev.show(Image.new("L", code.size, 128))
+    dev.wait(1000)
+    assert "Can't read this QR yet" not in dev.texts() and "{CAMERA}" in dev.texts()
+    dev.show(code)
+    dev.wait(600)
+    assert dev.screen == "WALLET", dev.text()
 
 
 def test_transaction_of_another_seed_is_refused(dev):

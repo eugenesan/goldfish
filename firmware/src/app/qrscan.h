@@ -23,6 +23,10 @@ bool qrscan_init(int width, int height);
 bool qrscan_frame(const uint8_t *gray, QrPayload *out);
 // QR finder patterns (the three corner squares) seen in the last frame, decoded or not.
 int qrscan_finders();
+// The last frame's QR code, read or not, as its four corners in the frame
+// (x, y each, around the code): the scan screens draw its outline. The code
+// that was read, else the first one seen. False if the frame held none.
+bool qrscan_outline(int xy[8]);
 void qrscan_free();
 
 // Platform hook: return the latest grayscale frame, or nullptr if none is ready.

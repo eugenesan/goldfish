@@ -42,7 +42,11 @@ The seed lives in RAM only: Forget seed or unplugging removes it.
    scanner starts at 1x. The shutter starts short, which keeps animated QRs
    on a screen sharp; after a second without a read it may stay open as long
    as Scan seed's (up to 40 ms), which paper in room light needs, until the
-   next read
+   next read. Every scanner (this one, Scan seed, Check card) outlines the QR
+   the camera sees, where it is in the picture: amber while it can't read
+   it, green once it has. A code seen for 1.5 s without a read gets "Can't
+   read this QR yet. Move closer and hold steady" under the picture, until it
+   is read or leaves the view
 4. Connect wallet (titled Your public key): shows the native segwit xpub as
    `[fingerprint/84h/0h/0h]xpub…`, readable by Sparrow (always spelled `xpub`,
    not `zpub`: the path says it is native segwit, and Nunchuk reads no `zpub`), with the start and end of the key under the QR and the
@@ -690,7 +694,7 @@ before finalizing the transaction. Coins are made up; nothing is broadcast.
   linked from the xpub QR, a receive address verified, a transaction with
   change reviewed and signed; the same transaction signed twice giving the same bytes, embit's, all low R; a 24-word seed typed in; a seed typed by word numbers; SeedQR Standard and Compact;
   an animated PSBT joined mid-cycle (fountain parts only) both ways and a base64 frame; the signed QR read in full screen; its zoom buttons (from 6 px down to 2 px and back, greyed at each end, each size the whole transaction; a long PSBT opening at 3 px, its 2 px frames of 690 bytes, and the card's own frames after);
-  Scan QR's zoom chip, 1x to 2x and back, an address read at 2x, and the next scanner at 1x again;
+  Scan QR's zoom chip, 1x to 2x and back, an address read at 2x, and the next scanner at 1x again; a QR with its middle covered getting "Can't read this QR yet" on Scan QR and Scan seed, gone once the view is empty, and the whole code read after;
   another seed's transaction, another wallet's address, and fake change;
   a payment to our own receive address, with it and the change each named with its list and number;
   change at an index no wallet scans, warned about with its path, cancelled, then accepted and signed, and not

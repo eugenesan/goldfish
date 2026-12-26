@@ -346,6 +346,12 @@ static int run_shots(const char *dir) {
     };
     ui_goto(UI_HOME_MENU); pump(300); save(dir, "1e_home_menu");
     ui_power_button_long(); pump(300); save(dir, "1f_power_off");
+    ui_goto(UI_SETTINGS); pump(300); save(dir, "1f1_settings");
+    ui_goto(UI_SETTINGS_BRIGHTNESS); pump(300); save(dir, "1f2_settings_brightness");
+    ui_goto(UI_SETTINGS_SCREENSAVER); pump(300); save(dir, "1f3_settings_screensaver");
+    ui_goto(UI_SETTINGS_SESSION); pump(300); save(dir, "1f4_settings_session");
+    ui_goto(UI_ABOUT); pump(300); save(dir, "1f5_about");
+    ui_goto(UI_ANALYZE); pump(500); save(dir, "1f6_analyze");
     ui_goto(UI_HOME); pump(300);
     ui_sk_hub_begin(); pump(300); save(dir, "1g_sk_hub");
     ui_sk_hub_identify(); pump(700); save(dir, "1h_sk_identify");

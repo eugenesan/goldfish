@@ -122,6 +122,40 @@ void test_frame_before_init() {
     TEST_ASSERT_FALSE(qrscan_frame(frame, &p));
 }
 
+
+// Large camera-like frame exercises the resolution pyramid in qrscan.cpp
+// (yes/no/no: quarter -> half -> full fallback).
+static uint8_t big_frame[1080 * 810];
+static void load_big(const char *path) {
+    int w, h, n;
+    uint8_t *img = stbi_load(path, &w, &h, &n, 1);
+    TEST_ASSERT_NOT_NULL_MESSAGE(img, path);
+    memset(big_frame, 128, sizeof(big_frame));
+    float s = fminf(700.0f / w, 700.0f / h);
+    int dw = int(w * s), dh = int(h * s), ox = (1080 - dw) / 2, oy = (810 - dh) / 2;
+    for (int y = 0; y < dh; y++)
+        for (int x = 0; x < dw; x++)
+            big_frame[(oy + y) * 1080 + ox + x] = img[int(y / s) * w + int(x / s)];
+    stbi_image_free(img);
+}
+
+void test_large_frame_pyramid() {
+    load_big("sim/samples/vector1_standard_24word.png");
+    qrscan_free();
+    TEST_ASSERT_TRUE(qrscan_init(1080, 810));
+    TEST_ASSERT_TRUE(qrscan_frame(big_frame, &p));
+    TEST_ASSERT_EQUAL(strlen(V1_STANDARD), p.len);
+    TEST_ASSERT_EQUAL_MEMORY(V1_STANDARD, p.data, p.len);
+}
+
+void test_large_frame_no_qr() {
+    memset(big_frame, 128, sizeof(big_frame));
+    qrscan_free();
+    TEST_ASSERT_TRUE(qrscan_init(1080, 810));
+    TEST_ASSERT_FALSE(qrscan_frame(big_frame, &p));
+    TEST_ASSERT_EQUAL(0, p.len);
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_standard_seedqr);
@@ -131,5 +165,7 @@ int main() {
     RUN_TEST(test_no_qr);
     RUN_TEST(test_outline);
     RUN_TEST(test_frame_before_init);
+    RUN_TEST(test_large_frame_pyramid);
+    RUN_TEST(test_large_frame_no_qr);
     return UNITY_END();
 }

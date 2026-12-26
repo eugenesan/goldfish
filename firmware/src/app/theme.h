@@ -65,7 +65,14 @@ namespace th {
 extern const lv_color_t BG, SURFACE, SURFACE_2, BORDER, TEXT, TEXT_2, TEXT_3;
 extern const lv_color_t ACCENT, ACCENT_DIM, GREEN, GREEN_DIM, RED, RED_DIM, AMBER, AMBER_DIM;
 
+#ifdef GOLDFISH_NEXUS_TARGET
+// Nexus 5 (1080x1920): keep the 240-pixel logical width and 4.5x uniform
+// fast-path scale, with 426 logical rows so the canvas fills the full 1920
+// height instead of letterboxing the 3:4 240x320 layout.
+constexpr int W = 240, H = 426, M = 16, CW = W - 2 * M, BAR = 48;
+#else
 constexpr int W = 240, H = 320, M = 16, CW = W - 2 * M, BAR = 48;
+#endif
 constexpr int CARD_PX = 14, CARD_PY = 12, CARD_IW = CW - 2 * CARD_PX;   // card padding, inner width
 constexpr int BTN_H = 48;
 

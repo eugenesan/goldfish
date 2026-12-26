@@ -134,3 +134,48 @@ def test_unified_sighash_review_and_sign(dev):
     assert "UNIFIED|ALL" in overview
     sig = next(iter(signed.inputs[0].partial_sigs.values()))
     assert sig[-1] == 0x21
+
+
+def test_hamburger_settings_about_analyze(dev):
+    dev.cmd("tap 220 20")
+    assert dev.screen == "HOME_MENU"
+    assert all(t in dev.texts() for t in ("Power off", "SeedKeeper", "Settings", "About"))
+    dev.tap("Settings")
+    assert dev.screen == "SETTINGS"
+    assert "50%" in dev.texts() and "1 min" in dev.texts() and "5 min" in dev.texts()
+    dev.tap("Screen brightness")
+    assert dev.screen == "SETTINGS_BRIGHTNESS" and "50%" in dev.texts()
+    dev.back()
+    assert dev.screen == "SETTINGS"
+    dev.tap("Screensaver")
+    assert dev.screen == "SETTINGS_SCREENSAVER"
+    dev.tap("2 min")
+    assert dev.screen == "SETTINGS" and "2 min" in dev.texts()
+    dev.tap("Session timeout")
+    assert dev.screen == "SETTINGS_SESSION" and "2 min" not in dev.texts()
+    dev.tap("5 min")
+    assert dev.screen == "SETTINGS" and "5 min" in dev.texts()
+    dev.back()
+    assert dev.screen == "HOME_MENU"
+    dev.tap("About")
+    assert dev.screen == "ABOUT" and "Version" in dev.text() and "Linux 7.3 LTS" in dev.text()
+    dev.tap("Analyze Device")
+    assert dev.screen == "ANALYZE"
+    dev.wait_for(lambda: "Device fingerprint" in dev.text(), ms=3000, what="analyze results")
+    assert "Bootloader (aboot)" in dev.text() and "Kern files" not in dev.text()
+    dev.back()
+    assert dev.screen == "ABOUT"
+
+
+def test_session_timeout_auto_poweroff(dev):
+    dev.cmd("tap 220 20")
+    dev.tap("Settings")
+    dev.tap("Session timeout")
+    dev.tap("2 min")
+    assert dev.screen == "SETTINGS"
+    try:
+        dev.wait(121000)   # fake clock: 121 s > 2 min session timeout
+    except RuntimeError as e:
+        assert "simulator died" in str(e)
+    else:
+        raise AssertionError("auto power-off did not fire at the session timeout")

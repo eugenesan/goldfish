@@ -83,6 +83,14 @@ void platform_camera_zoom(bool on);
 // module that sits the other way up from the one in Waveshare's kit. Kept in
 // RAM until unplugged. The simulator and the browser ignore it.
 void platform_camera_rotate();
+// Platform hook: battery state for the Home/Wallet indicator and About
+// page.  Returns false (percent stays -1) when no battery gauge is
+// available on this target; *charging means external power is attached
+// and the gauge is not reporting absent (kern's bolt rule).
+bool platform_battery_state(int *percent, bool *charging);
+// Platform hook: external USB/charger power attached right now (sampled
+// synchronously by the power-off page for its warning).
+bool platform_charger_connected();
 // Platform hook: in light too dim for one frame (the board, at its highest
 // gain), make the still the mean of several, waited for (up to ~0.4s: call
 // it from a timer, not a tap, with the user told to hold still). True if it

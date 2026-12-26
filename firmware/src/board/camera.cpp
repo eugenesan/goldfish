@@ -455,6 +455,13 @@ void platform_camera_still_free() {
 // Dim light (still_frames): more frames into the other slot, waited for
 // (~45ms each, at most 8), added to a running mean in the still. A camera
 // that sends nothing ends it at once: retries are for blank frames only.
+bool platform_battery_state(int *percent, bool *charging) {
+    if (percent) *percent = -1;
+    if (charging) *charging = false;
+    return false;   // no battery gauge modelled on the RP2350 board
+}
+bool platform_charger_connected() { return false; }
+
 bool platform_camera_still_average() {
     if (!still_held || state == CAM_OFF || state == CAM_FAILED || asleep || zoomed) return false;
     int n = still_frames(frame);

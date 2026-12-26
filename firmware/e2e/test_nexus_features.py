@@ -158,13 +158,13 @@ def test_hamburger_settings_about_analyze(dev):
     dev.back()
     assert dev.screen == "HOME_MENU"
     dev.tap("About")
-    assert dev.screen == "ABOUT" and "Version" in dev.text() and "Linux 7.3 LTS" in dev.text()
-    dev.tap("Analyze Device")
-    assert dev.screen == "ANALYZE"
+    assert dev.screen == "ABOUT" and "Version" in dev.text()
+    assert "Linux 7.3 LTS" not in dev.text()   # kernel info is only the uname below
     dev.wait_for(lambda: "Device fingerprint" in dev.text(), ms=3000, what="analyze results")
     assert "Bootloader (aboot)" in dev.text() and "Kern files" not in dev.text()
+    assert "Boot reason" not in dev.text() and "BCB request" not in dev.text() and "Boot hint" not in dev.text()
     dev.back()
-    assert dev.screen == "ABOUT"
+    assert dev.screen == "HOME_MENU"
 
 
 def test_session_timeout_auto_poweroff(dev):

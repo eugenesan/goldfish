@@ -270,6 +270,26 @@ void platform_camera_rotate() {}
 // SIM_DIM: act as the board does in dim light, to test the app's path for it
 bool platform_camera_still_average() { return still && getenv("SIM_DIM"); }
 
+// goldfish-nexus: battery state for tests, via env at start
+// (GF_SIM_BATTERY_PCT / GF_SIM_CHARGER) or the "battery <pct> <chg>"
+// control command.  Unset: no gauge, indicator hidden.
+static int sim_battery_pct = -2;
+static bool sim_battery_chg;
+bool platform_battery_state(int *percent, bool *charging) {
+    if (sim_battery_pct == -2) {
+        const char *e = getenv("GF_SIM_BATTERY_PCT");
+        sim_battery_pct = e ? atoi(e) : -1;
+        sim_battery_chg = getenv("GF_SIM_CHARGER") && atoi(getenv("GF_SIM_CHARGER"));
+    }
+    if (percent) *percent = sim_battery_pct;
+    if (charging) *charging = sim_battery_chg;
+    return sim_battery_pct >= 0 && sim_battery_pct <= 100;
+}
+bool platform_charger_connected() {
+    if (sim_battery_pct == -2) { int p; bool c; platform_battery_state(&p, &c); }
+    return sim_battery_chg;
+}
+
 // ------------------------------------------------------------ screenshots
 static uint8_t shot_buf[240 * 320 * 2];
 static lv_display_t *shot_disp;
@@ -351,7 +371,7 @@ static int run_shots(const char *dir) {
     ui_goto(UI_SETTINGS_SCREENSAVER); pump(300); save(dir, "1f3_settings_screensaver");
     ui_goto(UI_SETTINGS_SESSION); pump(300); save(dir, "1f4_settings_session");
     ui_goto(UI_ABOUT); pump(300); save(dir, "1f5_about");
-    ui_goto(UI_ANALYZE); pump(500); save(dir, "1f6_analyze");
+    ui_goto(UI_ABOUT); pump(500); save(dir, "1f6_analyze");
     ui_goto(UI_HOME); pump(300);
     ui_sk_hub_begin(); pump(300); save(dir, "1g_sk_hub");
     ui_sk_hub_identify(); pump(700); save(dir, "1h_sk_identify");
@@ -1015,6 +1035,9 @@ static int run_control() {
             ui_power_button_short();
         } else if (!strcmp(line, "power long")) {
             ui_power_button_long();
+        } else if (sscanf(line, "battery %d %d", &a, &b) == 2) {
+            sim_battery_pct = a;
+            sim_battery_chg = b != 0;
         } else if (!strcmp(line, "saver")) {
             printf("%d\n", ui_screensaver_active() ? 1 : 0);
         } else if (!strcmp(line, "hang")) {   // never comes back: for testing what catches that

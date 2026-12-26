@@ -65,7 +65,13 @@ SeedQrResult seedqr_decode(const uint8_t *data, size_t len, bool byte_mode, Seed
 void seedqr_standard(const SeedEntropy &e, char out[97]) {
     uint16_t idx[24];
     int n = seed_word_indexes(e, idx);
-    for (int w = 0; w < n; w++) snprintf(out + 4 * w, 5, "%04u", unsigned(idx[w]));
+    for (int w = 0; w < n; w++) {
+        unsigned v = idx[w];
+        out[4 * w] = char('0' + (v / 1000) % 10);
+        out[4 * w + 1] = char('0' + (v / 100) % 10);
+        out[4 * w + 2] = char('0' + (v / 10) % 10);
+        out[4 * w + 3] = char('0' + v % 10);
+    }
     out[4 * n] = 0;
     secure_zero(idx, sizeof(idx));
 }

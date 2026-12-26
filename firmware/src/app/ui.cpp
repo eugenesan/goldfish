@@ -2404,7 +2404,7 @@ static char child_num[11] = "0";         // child number; reset when a length is
 // Seed material shown on screen. lv_label_set_text would copy it into the LVGL
 // heap, which is freed without wiping; these labels point at static buffers
 // (lv_label_set_text_static) that new_seed_wipe() zeroes.
-static char txt_words[24][12], txt_field[16], txt_sugg[2][12], txt_tail[40];
+static char txt_words[24][12], txt_field[16], txt_sugg[2][12], txt_tail[64];
 
 // ---------------------------------------------------------------- written page
 // Written words on Scan seed: one still of the written backup (platform_camera_still), its
@@ -3377,8 +3377,8 @@ static void build_page_scene(lv_obj_t *scr) {
 // first word), but no more than the seed's words where the extra ones can't
 // be words of it (page_fit_slots).
 static void page_make_slots() {
-    uint8_t pieces[PAGE_MAX_WORDS], at[PAGE_MAX_WORDS];
-    bool ok[PAGE_MAX_WORDS], keep[PAGE_MAX_WORDS];
+    uint8_t pieces[PAGE_MAX_WORDS] = {}, at[PAGE_MAX_WORDS] = {};
+    bool ok[PAGE_MAX_WORDS] = {}, keep[PAGE_MAX_WORDS] = {};
     int n = 0;
     for (int i = 0; i < ncands; i++)
         if (cands[i].ok || !page.words[cands[i].piece].unsure) {   // an unsure piece not read: a stray, no row
@@ -3651,7 +3651,7 @@ static void page_row_draw_cb(lv_event_t *e) {
     lv_layer_t *layer = lv_event_get_layer(e);
     lv_area_t a;
     lv_obj_get_coords(lv_event_get_target_obj(e), &a);
-    char num[4];
+    char num[12];
     snprintf(num, sizeof(num), "%d", i + 1);
     lv_draw_label_dsc_t d;
     lv_draw_label_dsc_init(&d);
@@ -4839,7 +4839,7 @@ static void build_psbt_overview() {
     lv_obj_align(amount(scr, headline, TEXT), LV_ALIGN_TOP_MID, 0, BAR + 32);
 
     int nrec = recipient_count();
-    char rec[8], fee[40], chg[40];
+    char rec[12], fee[40], chg[40];
     snprintf(rec, sizeof(rec), "%d", nrec);
     fmt_btc(review.fee, fee, sizeof(fee));
     fmt_btc(review.change, chg, sizeof(chg));

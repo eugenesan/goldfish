@@ -216,6 +216,7 @@ void ui_turn();
 // SeedKeeper flow helpers (tests/scripted screenshots use these like ui_word_key).
 void ui_sk_pin_key(int k);            // ASCII char code (legacy 0..9 digit), -1 for Del
 void ui_sk_pin_ok();
+void ui_sk_card_confirm();            // Check card screen "Send PIN"
 void ui_sk_label_ok(const char *label);
 void ui_sk_choose_secret(int row);
 void ui_sk_begin_load();              // start SeedKeeper load/new/save at its PIN screen

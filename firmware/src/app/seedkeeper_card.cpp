@@ -22,9 +22,9 @@ static bool s_logged_in;
 static char s_pin[SEEDKEEPER_PIN_MAX + 1];
 static uint8_t s_card_fp[32];
 static bool s_card_identified;
-/* Identity remembered for this powered session: set by Identify (after the
- * live encrypted 0xAD check) and required when a PIN is sent.  Not secret,
- * cleared only on power-off (static RAM zero). */
+/* Identity accepted for this powered session: set only by Send PIN on the
+ * Check card screen (after the live encrypted 0xAD check) and required when
+ * a PIN is sent.  Not secret, cleared only on power-off (static RAM zero). */
 static uint8_t s_identified_fp[32];
 static bool s_identified_valid;
 /* Shown to the user, not accepted yet. */
@@ -288,6 +288,34 @@ int sk_card_login(const char *pin, char *err, size_t err_cap) {
   }
   uint8_t expected[32];
   memcpy(expected, s_identified_fp, 32);
+  /* Fast path: the card was just identified for the Check card screen and the
+   * secure channel is still open.  Verify the PIN on that same session so the
+   * user does not need to re-tap/re-identify the card; the session keys are
+   * bound to the accepted card, and a wrong PIN/card status is returned
+   * without retrying.  On a lost link fall back to a fresh open below. */
+  if (s_open && s_card_identified &&
+      memcmp(s_card_fp, expected, 32) == 0) {
+    sk_scrub(s_pin, sizeof(s_pin));
+    snprintf(s_pin, sizeof(s_pin), "%s", pin);
+    int rc = seedkeeper_verify_pin(&s_sk, pin);
+    if (rc == 0) {
+      s_logged_in = true;
+      memcpy(s_session_fp, expected, 32);
+      s_session_valid = true;
+      sk_scrub(expected, sizeof(expected));
+      return 0;
+    }
+    if (rc != SEEDKEEPER_ERR_IO) {
+      if (rc == SEEDKEEPER_ERR_CANCEL) {
+        if (err)
+          snprintf(err, err_cap, "Cancelled");
+      } else {
+        sk_err_status(&s_sk, err, err_cap);
+      }
+      sk_scrub(expected, sizeof(expected));
+      return -1;
+    }
+  }
   sk_card_close();
   s_other_card = false;
   int rc = card_identify(pin, true, false, expected, nullptr, err, err_cap);

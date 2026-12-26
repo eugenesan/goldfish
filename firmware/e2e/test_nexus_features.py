@@ -22,6 +22,7 @@ def wait_screen(dev, name, ms=3000):
 def confirm_card(dev):
     """First card login in a boot shows the live card identity before the PIN."""
     wait_screen(dev, "SK_CARD_CONFIRM")
+    assert "Confirm this card before sending the PIN." in dev.text()
     assert "Card fingerprint:" in dev.text() and "Send PIN" in dev.texts()
     dev.tap("Send PIN")
 

@@ -5759,7 +5759,7 @@ static void sk_format_card_identity(const uint8_t fp[32], bool is_new, bool conf
     snprintf(sk_text_title, sizeof(sk_text_title), "Card");
     if (confirm) {
         snprintf(sk_text_body, sizeof(sk_text_body),
-                 "%sThis card has not been identified this session.\n\nCard fingerprint:\n%s %s %s %s\n\nCard ID:\n%s\n\nSHA256:\n%s\n\nCheck the words and SHA256 match the card in your hand before sending the PIN.",
+                 "%sConfirm this card before sending the PIN.\n\nCard fingerprint:\n%s %s %s %s\n\nCard ID:\n%s\n\nSHA256:\n%s\n\nCheck the words and SHA256 match the card in your hand before sending the PIN.",
                  is_new ? "NEW CARD\n\n" : "", w1, w2, w3, w4, hex, sha);
     } else {
         snprintf(sk_text_body, sizeof(sk_text_body),
@@ -6341,6 +6341,9 @@ static void sk_card_confirm_cancel_cb(lv_event_t *) {
 static void sk_card_confirm_ok_cb(lv_event_t *) {
     sk_card_accept_identity();
     ui_goto(UI_SK_BUSY);
+}
+void ui_sk_card_confirm() {
+    if (ui_current() == UI_SK_CARD_CONFIRM) sk_card_confirm_ok_cb(nullptr);
 }
 static void build_sk_card_confirm() {
     lv_obj_t *scr = screen();

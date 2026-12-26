@@ -1,11 +1,13 @@
 // SHA-256 streaming/one-shot for unified_sighash.c (goldfish-nexus).
 //
-// Ported from kern-nexus main/core/crypto_utils.c's hash subset.  Kern
-// verified that legacy mbedtls_sha256_* streaming computes wrong digests in
-// this ARM build, while PSA streaming is correct; GOLDFISH_USE_PSA=1 (Nexus
-// and host simulator/tests) therefore uses PSA.  The #else branch is a small
-// self-contained SHA-256 so the upstream RP2350 board env (no mbedTLS dep)
-// still builds.
+// Ported from kern-nexus main/core/crypto_utils.c's hash subset.  An earlier
+// report of wrong legacy mbedtls_sha256_* streaming digests on ARM was traced
+// to caller stack/seek bugs (not mbedTLS); `--selftest sha` on the Nexus 5
+// passes for legacy one-shot/streaming, PSA, and this fallback (2026-12-25).
+// GOLDFISH_USE_PSA=1 (Nexus and host simulator/tests) uses PSA; the #else
+// branch is a small self-contained SHA-256 so the upstream RP2350 board env
+// (no mbedTLS dep) still builds.  device_verify.c and seedkeeper.c use
+// mbedTLS one-shot/streaming directly (all four paths pass the self-test).
 #include "crypto_utils.h"
 #include <string.h>
 

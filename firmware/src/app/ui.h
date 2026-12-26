@@ -116,6 +116,7 @@ enum UiScreen {
     UI_SETTINGS_SCREENSAVER,
     UI_SETTINGS_SESSION,
     UI_ABOUT,            // hamburger About: version, battery, Analyze Device at the end
+    UI_SK_CARD_CONFIRM,  // first card login this boot: show identity, confirm before PIN
 };
 
 void ui_build();
@@ -215,6 +216,7 @@ void ui_turn();
 // SeedKeeper flow helpers (tests/scripted screenshots use these like ui_word_key).
 void ui_sk_pin_key(int k);            // ASCII char code (legacy 0..9 digit), -1 for Del
 void ui_sk_pin_ok();
+void ui_sk_card_confirm();            // Check card screen "Send PIN"
 void ui_sk_label_ok(const char *label);
 void ui_sk_choose_secret(int row);
 void ui_sk_begin_load();              // start SeedKeeper load/new/save at its PIN screen
@@ -228,5 +230,6 @@ void ui_sk_secret_open(int index);
 void ui_sk_cancel();
 void ui_dev_scroll(int dy);          // dev shell: scroll current screen's scrollable area
 // Settings state is RAM-only (stateless signer); exposed for sim/test hooks.
+bool ui_analyze_ready();              // About worker done and rendered (simulator shots)
 void ui_settings_set_session_timeout(unsigned seconds);
 unsigned ui_settings_session_timeout();

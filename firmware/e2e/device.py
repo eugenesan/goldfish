@@ -9,6 +9,7 @@ import queue
 import re
 import subprocess
 import threading
+import time
 from collections import namedtuple
 from pathlib import Path
 
@@ -196,8 +197,13 @@ class Device:
     def wait_for(self, done, ms=20000, what="the screen to change"):
         for _ in range(ms // 50):
             if done():
+                # A screen changed by a worker thread is reported as soon as it
+                # becomes current, while its 120 ms load animation is still
+                # running and taps would be swallowed.  Let it settle.
+                self.wait(150)
                 return
             self.wait(50)
+            time.sleep(0.005)
         raise AssertionError("gave up waiting for %s on %s:\n%s" % (what, self.screen, self.text()))
 
     # ------------------------------------------------------------ camera

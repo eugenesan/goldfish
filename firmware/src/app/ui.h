@@ -227,6 +227,7 @@ void ui_sk_hub_list();
 void ui_sk_hub_info();
 void ui_sk_secret_open(int index);
 void ui_sk_cancel();
+void ui_dev_scroll(int dy);          // dev shell: scroll current screen's scrollable area
 // Settings state is RAM-only (stateless signer); exposed for sim/test hooks.
 bool ui_analyze_ready();              // About worker done and rendered (simulator shots)
 void ui_settings_set_session_timeout(unsigned seconds);

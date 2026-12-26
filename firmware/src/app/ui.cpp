@@ -6940,6 +6940,9 @@ static void about_back_cb(lv_event_t *) { ui_goto(UI_HOME_MENU); }
 
 // Analyze Device worker (pthread on target; immediate weak fallback on host).
 static lv_obj_t *analyze_body;
+#ifdef GOLDFISH_BARE_SHELL
+static lv_obj_t *about_area;
+#endif
 static lv_timer_t *analyze_timer;
 static volatile bool analyze_done;
 static device_verify_result_t analyze_res;
@@ -7067,6 +7070,9 @@ static void build_about() {
     lv_obj_set_size(area, W, H - M - (BAR + 2));
     lv_obj_set_style_pad_hor(area, M, 0);
     lv_obj_align(area, LV_ALIGN_TOP_MID, 0, BAR + 2);
+#ifdef GOLDFISH_BARE_SHELL
+    about_area = area;
+#endif
     lv_obj_set_scroll_dir(area, LV_DIR_VER);
     lv_obj_set_style_pad_bottom(area, M, 0);
     lv_obj_set_style_pad_right(area, 0, LV_PART_SCROLLBAR);
@@ -7464,6 +7470,28 @@ void ui_goto(UiScreen s) {
     apply_backlight();
     loading_hide();   // after the build: Seed ready's PBKDF2 would otherwise count as the cover's fade time
 }
+
+#ifdef GOLDFISH_BARE_SHELL
+// Dev-shell hook (ui_cmd "scroll <dy>"): scroll the current screen's
+// scrollable area, for scripted screenshots and device diagnostics.
+static lv_obj_t *dev_find_scroll(lv_obj_t *o) {
+    if (!o) return nullptr;
+    if (lv_obj_has_flag(o, LV_OBJ_FLAG_SCROLLABLE) &&
+        (lv_obj_get_scroll_bottom(o) > 0 || lv_obj_get_scroll_top(o) > 0))
+        return o;
+    uint32_t n = lv_obj_get_child_count(o);
+    for (uint32_t i = 0; i < n; i++) {
+        lv_obj_t *r = dev_find_scroll(lv_obj_get_child(o, i));
+        if (r) return r;
+    }
+    return nullptr;
+}
+void ui_dev_scroll(int dy) {
+    lv_obj_t *o = (current == UI_ABOUT && about_area) ? about_area
+                                                     : dev_find_scroll(lv_screen_active());
+    if (o) lv_obj_scroll_by(o, 0, dy, LV_ANIM_OFF);
+}
+#endif
 
 UiScreen ui_current() { return current; }
 

@@ -37,7 +37,7 @@ static double gamma_p(double a, double x) {
         }
         return sum * front;
     }
-    const double tiny = 1e-300;
+    const double tiny = ldexp(1.0, -996);
     double b = x + 1 - a, c = 1 / tiny, d = 1 / b, h = d;
     for (int i = 1; i < 500; i++) {
         double an = -i * (i - a);

@@ -1,3 +1,4 @@
+import os
 import subprocess
 
 import pytest
@@ -8,7 +9,10 @@ from device import BINARY, FIRMWARE, Device
 @pytest.fixture(scope="session", autouse=True)
 def simulator():
     """Build the simulator the tests drive (a no-op when it is up to date)."""
-    subprocess.run(["pio", "run", "-e", "sim", "-s"], cwd=FIRMWARE, check=True)
+    # goldfish-nexus builds out-of-tree via scripts/build-sim.sh; the wrapper
+    # passes GOLDFISH_NEXUS_SIM_BINARY.  Keep upstream's pio path otherwise.
+    if not os.environ.get("GOLDFISH_NEXUS_SIM_BINARY"):
+        subprocess.run(["pio", "run", "-e", "sim", "-s"], cwd=FIRMWARE, check=True)
     assert BINARY.exists()
 
 

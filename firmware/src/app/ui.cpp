@@ -6940,9 +6940,7 @@ static void about_back_cb(lv_event_t *) { ui_goto(UI_HOME_MENU); }
 
 // Analyze Device worker (pthread on target; immediate weak fallback on host).
 static lv_obj_t *analyze_body;
-#ifdef GOLDFISH_BARE_SHELL
 static lv_obj_t *about_area;
-#endif
 static lv_timer_t *analyze_timer;
 static volatile bool analyze_done;
 static device_verify_result_t analyze_res;
@@ -7019,11 +7017,14 @@ static void analyze_render() {
     if (!analyze_res.ok) {
         analyze_text(col, "Measurement incomplete: the partition table or a measured partition failed validation.",
                      &inter_15, RED);
-        return;
+    } else {
+        analyze_hash(col, "Device fingerprint", analyze_res.global_sha);
+        analyze_hash(col, "Recovery (logical)", analyze_res.recovery_logical_sha);
+        analyze_hash(col, "Boot (logical)", analyze_res.boot_logical_sha);
     }
-    analyze_hash(col, "Device fingerprint", analyze_res.global_sha);
-    analyze_hash(col, "Recovery (logical)", analyze_res.recovery_logical_sha);
-    analyze_hash(col, "Boot (logical)", analyze_res.boot_logical_sha);
+    lv_obj_t *scr = lv_obj_get_screen(analyze_body);
+    lv_obj_update_layout(scr);
+    if (about_area) lv_obj_scroll_to_y(about_area, 0, LV_ANIM_OFF);
 }
 
 static void analyze_poll_cb(lv_timer_t *) {
@@ -7048,8 +7049,8 @@ static void analyze_stop() {
 
 static void analyze_start(lv_obj_t *body) {
     analyze_body = body;
-    lv_obj_align(para(body, "Measuring flash partitions...", &inter_15, TEXT_2),
-                 LV_ALIGN_TOP_MID, 0, 20);
+    analyze_text(body, "Measuring flash partitions...", &inter_15, TEXT_2);
+    lv_obj_update_layout(lv_obj_get_screen(body));
     analyze_done = false;
 #if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
     analyze_thread_started = pthread_create(&analyze_thread, nullptr, analyze_thread_fn, nullptr) == 0;
@@ -7070,9 +7071,7 @@ static void build_about() {
     lv_obj_set_size(area, W, H - M - (BAR + 2));
     lv_obj_set_style_pad_hor(area, M, 0);
     lv_obj_align(area, LV_ALIGN_TOP_MID, 0, BAR + 2);
-#ifdef GOLDFISH_BARE_SHELL
     about_area = area;
-#endif
     lv_obj_set_scroll_dir(area, LV_DIR_VER);
     lv_obj_set_style_pad_bottom(area, M, 0);
     lv_obj_set_style_pad_right(area, 0, LV_PART_SCROLLBAR);
@@ -7085,7 +7084,7 @@ static void build_about() {
     lv_obj_set_width(col, CW);
     lv_obj_set_height(col, LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_flex_align(col, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
     lv_obj_set_style_pad_row(col, 10, 0);
     lv_obj_align(col, LV_ALIGN_TOP_MID, 0, 0);
 
@@ -7095,7 +7094,18 @@ static void build_about() {
     text(col, "Sign and forget.", &inter_15, TEXT_2);
     char ver[64];
     snprintf(ver, sizeof(ver), "Version %s", FW_VERSION);
-    text(col, ver, &mono_16, TEXT_3);
+    lv_obj_t *ver_l = text(col, ver, &inter_15, TEXT_3, LV_TEXT_ALIGN_CENTER);
+    lv_obj_set_width(ver_l, CW);
+    lv_label_set_long_mode(ver_l, LV_LABEL_LONG_WRAP);
+#ifdef FW_COMMIT
+    if (FW_COMMIT[0]) {
+        char com[64];
+        snprintf(com, sizeof(com), "commit %s", FW_COMMIT);
+        lv_obj_t *com_l = text(col, com, &inter_13, TEXT_3, LV_TEXT_ALIGN_CENTER);
+        lv_obj_set_width(com_l, CW);
+        lv_label_set_long_mode(com_l, LV_LABEL_LONG_WRAP);
+    }
+#endif
     char batt[64];
     if (battery_state_line(batt, sizeof(batt)))
         text(col, batt, &inter_15, TEXT_3);
@@ -7108,6 +7118,8 @@ static void build_about() {
     lv_obj_set_flex_flow(sec, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(sec, 10, 0);
     analyze_start(sec);
+    lv_obj_update_layout(scr);
+    lv_obj_scroll_to_y(area, 0, LV_ANIM_OFF);
     show(scr);
 }
 

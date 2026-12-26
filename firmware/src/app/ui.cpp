@@ -6229,7 +6229,6 @@ static void sk_apply_result(uint32_t gen) {
         backup_menu = false;
         backup_kind = 0;
         backup_cancel = UI_NEW_SEED;
-        ready_fp[0] = 0;
         ui_goto(UI_BACKUP_WARNING);
     } else if (sk_result.kind == 5) {
         ui_goto(UI_SK_CARD_CONFIRM);

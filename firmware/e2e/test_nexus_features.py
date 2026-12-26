@@ -56,7 +56,10 @@ def test_seedkeeper_new_reviews_then_loads(dev):
         dev.wait(500)
     dev.tap("Written down")
     assert "Seed ready" in dev.text()
-    dev.tap("Use it")
+    dev.tap("Use now")
+    assert "Use without testing?" in dev.text()
+    use = [w for w in dev.widgets() if w.kind == "label" and w.text == "Use now"][-1]
+    dev._tap(use)
     assert dev.screen == "WALLET" and "SeedKeeper" not in dev.text()
 
 

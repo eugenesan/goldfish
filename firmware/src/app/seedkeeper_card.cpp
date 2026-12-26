@@ -27,6 +27,10 @@ static bool s_card_identified;
  * cleared only on power-off (static RAM zero). */
 static uint8_t s_identified_fp[32];
 static bool s_identified_valid;
+/* Shown to the user, not accepted yet. */
+static uint8_t s_pending_fp[32];
+static bool s_pending_valid;
+static bool s_other_card;
 /* Fingerprint of the card logged in for the current card session; used to
  * reject a swapped card on reconnect/relogin. */
 static uint8_t s_session_fp[32];
@@ -187,6 +191,7 @@ static int card_identify(const char *pin, bool store_pin, bool remember,
     return -1;
   }
   if (seedkeeper_sc_identify(&s_sk) != 0) {
+    s_other_card = expected_fp && s_sk.auth_failed;
     if (s_sk.auth_failed && err)
       snprintf(err, err_cap,
                expected_fp ? "Different card" : "Card identity mismatch");
@@ -208,7 +213,8 @@ static int card_identify(const char *pin, bool store_pin, bool remember,
       snprintf(err, err_cap, "Could not read card identity");
     return -1;
   }
-  if (expected_fp && memcmp(s_card_fp, expected_fp, 32) != 0) {
+  s_other_card = expected_fp && memcmp(s_card_fp, expected_fp, 32) != 0;
+  if (s_other_card) {
     if (err)
       snprintf(err, err_cap, "Different card");
     return -1;
@@ -219,10 +225,10 @@ static int card_identify(const char *pin, bool store_pin, bool remember,
   if (remember)
     remember_fp(s_card_fp);
   if (!pin) {
-    /* Identify establishes the fingerprint this powered session expects
-     * for PIN login. */
-    memcpy(s_identified_fp, s_card_fp, 32);
-    s_identified_valid = true;
+    /* Only shown so far: the PIN goes to this card after the user accepts it
+     * (sk_card_accept_identity). */
+    memcpy(s_pending_fp, s_card_fp, 32);
+    s_pending_valid = true;
   }
   if (pin) {
     if (store_pin) {
@@ -242,7 +248,8 @@ static int card_identify(const char *pin, bool store_pin, bool remember,
 }
 
 int sk_card_identify(uint8_t fp[32], bool *is_new, char *err, size_t err_cap) {
-  sk_card_reset_cancel();
+  /* The UI clears the cancel flag before starting the worker; clearing it
+   * here could swallow a Cancel pressed just after the worker starts. */
   sk_card_close();
   if (card_identify(nullptr, false, true, nullptr, is_new, err, err_cap) != 0)
     return -1;
@@ -252,6 +259,19 @@ int sk_card_identify(uint8_t fp[32], bool *is_new, char *err, size_t err_cap) {
 }
 
 bool sk_card_identified() { return s_identified_valid; }
+
+void sk_card_accept_identity() {
+  if (!s_pending_valid)
+    return;
+  memcpy(s_identified_fp, s_pending_fp, 32);
+  s_identified_valid = true;
+  s_pending_valid = false;
+}
+
+void sk_card_reject_identity() {
+  s_pending_valid = false;
+  s_identified_valid = false;
+}
 
 int sk_card_login(const char *pin, char *err, size_t err_cap) {
   if (!pin || strlen(pin) < SEEDKEEPER_PIN_MIN ||
@@ -266,14 +286,17 @@ int sk_card_login(const char *pin, char *err, size_t err_cap) {
       snprintf(err, err_cap, "Identify the card first (SeedKeeper > Identify)");
     return -1;
   }
-  sk_card_reset_cancel();
   uint8_t expected[32];
   memcpy(expected, s_identified_fp, 32);
   sk_card_close();
+  s_other_card = false;
   int rc = card_identify(pin, true, false, expected, nullptr, err, err_cap);
   if (rc == 0) {
     memcpy(s_session_fp, expected, 32);
     s_session_valid = true;
+  } else if (s_other_card) {
+    /* Not the accepted card: the next attempt shows the new one first. */
+    sk_card_reject_identity();
   }
   sk_scrub(expected, sizeof(expected));
   return rc;
@@ -453,7 +476,9 @@ int sk_card_generate_seed(SeedEntropy *out, char *err, size_t err_cap) {
   rc = seedkeeper_export_secret(&s_sk, id, secret, &secret_len);
   if (rc != 0) {
     sk_err_status(&s_sk, err, err_cap);
-    (void)seedkeeper_reset_secret(&s_sk, id);
+    if (seedkeeper_reset_secret(&s_sk, id) != 0 && err)
+      snprintf(err, err_cap,
+               "Card link lost; a temporary 'goldfish-temp' secret may remain on the card");
     sk_scrub(secret, sizeof(secret));
     return -1;
   }
@@ -473,7 +498,9 @@ int sk_card_generate_seed(SeedEntropy *out, char *err, size_t err_cap) {
   out->len = 32;
   sk_scrub(bytes, sizeof(bytes));
   if (seedkeeper_reset_secret(&s_sk, id) != 0) {
-    sk_err_status(&s_sk, err, err_cap);
+    if (err)
+      snprintf(err, err_cap,
+               "Temporary 'goldfish-temp' secret could not be deleted; remove it from the card");
     sk_scrub(out, sizeof(*out));
     return -1;
   }

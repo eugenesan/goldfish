@@ -6335,9 +6335,11 @@ static void build_sk_text() {
 }
 
 static void sk_card_confirm_cancel_cb(lv_event_t *) {
+    sk_card_reject_identity();
     ui_goto(sk_pin_back ? sk_pin_back : UI_SK_HUB);
 }
 static void sk_card_confirm_ok_cb(lv_event_t *) {
+    sk_card_accept_identity();
     ui_goto(UI_SK_BUSY);
 }
 static void build_sk_card_confirm() {

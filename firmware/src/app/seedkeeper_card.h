@@ -19,6 +19,9 @@ void sk_card_close();
 void sk_card_cancel_work();
 void sk_card_reset_cancel();
 bool sk_card_identified();
+/* The user pressed Send PIN / Cancel on the card check screen. */
+void sk_card_accept_identity();
+void sk_card_reject_identity();
 
 // Standalone read-only identification (no PIN): SELECT, GET_STATUS, secure
 // channel init and authentikey fingerprint.  `is_new` reports whether this

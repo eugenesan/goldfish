@@ -92,6 +92,7 @@ def test_seedkeeper_hub_identify_info_and_secrets(dev):
     dev.tap("Card info")
     assert dev.screen == "SK_PIN"
     pin(dev)
+    confirm_card(dev)
     wait_screen(dev, "SK_TEXT")
     assert "Protocol" in dev.text() and "Secrets 1" in dev.text()
     dev.tap("Done")

@@ -1029,8 +1029,8 @@ static int run_control() {
     lv_indev_set_type(touch, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(touch, [](lv_indev_t *, lv_indev_data_t *d) {
         // (kept on the screen: a tap that turned it back upright was further right than it is wide)
-        d->point.x = LV_MIN(touch_at.x, lv_display_get_horizontal_resolution(nullptr) - 1);
-        d->point.y = LV_MIN(touch_at.y, lv_display_get_vertical_resolution(nullptr) - 1);
+        d->point.x = LV_MAX(0, LV_MIN(touch_at.x, lv_display_get_horizontal_resolution(nullptr) - 1));
+        d->point.y = LV_MAX(0, LV_MIN(touch_at.y, lv_display_get_vertical_resolution(nullptr) - 1));
         d->state = touch_down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
     });
     cam_override = true;   // no picture until a "camera" command
@@ -1164,6 +1164,23 @@ int main() {
     sim_heap_outside(true);   // the window's image is bigger than the board's heap
     lv_display_t *d = x11_disp = lv_x11_window_create("RP2350 signer (sim)", 240, 320);
     lv_x11_inputs_create(d, nullptr);  // the X11 driver hides the system cursor
+    // The X11 driver clamps only the upper bound; dragging outside the window
+    // gives negative coordinates and LVGL warns on every motion event. Clamp
+    // both ends around the driver's own pointer read callback.
+    static lv_indev_read_cb_t x11_pointer_read;
+    for (lv_indev_t *in = lv_indev_get_next(nullptr); in; in = lv_indev_get_next(in)) {
+        if (lv_indev_get_type(in) != LV_INDEV_TYPE_POINTER) continue;
+        x11_pointer_read = lv_indev_get_read_cb(in);
+        lv_indev_set_read_cb(in, [](lv_indev_t *indev, lv_indev_data_t *data) {
+            if (x11_pointer_read) x11_pointer_read(indev, data);
+            const int w = lv_display_get_horizontal_resolution(nullptr) - 1;
+            const int h = lv_display_get_vertical_resolution(nullptr) - 1;
+            if (data->point.x < 0) data->point.x = 0;
+            else if (data->point.x > w) data->point.x = w;
+            if (data->point.y < 0) data->point.y = 0;
+            else if (data->point.y > h) data->point.y = h;
+        });
+    }
     sim_heap_outside(false);
     // A turned screen: the driver makes its image again, off the app's heap as the first was.
     lv_display_add_event_cb(d, [](lv_event_t *) { sim_heap_outside(true); },

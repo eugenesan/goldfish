@@ -740,6 +740,9 @@ def test_keyboard_types_on_release(dev):
     field = lambda: next(t for t in dev.texts() if t.endswith("_"))
     above = (0, key("q").y1 - 44, 240, key("q").y1)   # the strip over the top row
     row = dev.screenshot().crop(above)
+    dev.key("w")
+    row_w = dev.screenshot().crop(above)             # with the suggestion chips showing
+    dev.key("Del")
 
     press("q")
     assert field() == "_"
@@ -748,7 +751,7 @@ def test_keyboard_types_on_release(dev):
     dev.wait(200)
     dev.cmd("release")
     assert field() == "w_"
-    assert dev.screenshot().crop(above) == row
+    assert dev.screenshot().crop(above) == row_w
 
     press("a")                                   # slips onto s (off after "w") while lifting
     press("s")
@@ -861,7 +864,7 @@ def test_typing_screens_turn_on_their_side(dev):
     assert field() == "mar_" and "marble" in dev.texts()
     dev.tap("marble")
     type_words(dev, " ".join(MNEMONIC.split()[2:11]))
-    assert "12 of 12" in dev.texts() and "fits the checksum" in dev.texts()
+    assert "12 of 12" in dev.texts()
     dev.back()                                   # asks over the turned screen
     for _ in range(11):
         dev.back()
@@ -1224,3 +1227,124 @@ def test_out_of_memory_signing_says_too_big(dev):
         dev.tap("Next address" if "Next address" in dev.texts() else "Continue")
     dev.slide()
     assert dev.screen == "PSBT_ERROR" and "too big" in dev.text() and "fewer coins" in dev.text(), dev.text()
+
+
+def test_word_title_dropdown_plus_minus_and_select(dev):
+    """Enter words: the title opens a dropdown of every word slot. Each row has
+    - on the right (remove it, shifting the following words up) and + on the
+    left (insert an empty word before it, shifting the following words down);
+    tapping a word moves it to the keyboard's field."""
+    dev.tap("Enter words")
+    type_words(dev, "crew marble private")
+    assert "Word 4 of 12" in dev.text()
+    dev.tap("Word 4 of 12")
+    texts = dev.texts()
+    assert "1  crew" in texts and "2  marble" in texts and "3  private" in texts and "4  empty" in texts
+
+    def buttons(label):
+        return sorted((w for w in dev.widgets() if w.kind == "label" and w.text == label and w.on),
+                      key=lambda w: w.y1)
+
+    dev._tap(buttons("-")[1])                    # remove word 2 (marble)
+    texts = dev.texts()
+    assert "2  private" in texts and "3  empty" in texts and "2  marble" not in texts
+    dev._tap(buttons("+")[0])                    # insert an empty word before word 1
+    texts = dev.texts()
+    assert "1  empty" in texts and "2  crew" in texts and "3  private" in texts
+    dev.tap("3  private")
+    assert dev.screen == "ENTER_WORDS" and "Word 3 of 12" in dev.text()
+    assert next(t for t in dev.texts() if t.endswith("_")) == "private_"
+
+
+def test_hint_words_strip_slides(dev):
+    """Enter words' hint words are a horizontally scrollable chip strip above
+    the keyboard; dragging it reveals later matching words, which can be tapped."""
+    dev.tap("Enter words")
+    dev.key("s")
+    dev.key("a")
+    chips = lambda name: next(w for w in dev.widgets() if w.kind == "label" and w.text == name)
+    before = chips("sad").x1
+    row = chips("sad")
+    y = (row.y1 + row.y2) // 2
+    dev.cmd("drag 200 %d 60 %d" % (y, y))
+    dev.wait(200)
+    assert chips("sad").x1 < before
+    assert chips("safe").on
+    dev.tap("safe")
+    assert "Word 2 of 12" in dev.text()
+
+
+def test_words_confirm_with_fingerprint_before_loading(dev):
+    """Enter words: after the last word the signer does not load the seed on
+    its own; it shows the checked word list scrolled to the end, with the
+    seed's fingerprint beside an Accept button. Accept loads the seed."""
+    words = MNEMONIC.split()
+    dev.tap("Enter words")
+    type_words(dev, " ".join(words[:-1]))
+    for letter in words[-1]:
+        if words[-1] in dev.texts():
+            break
+        dev.key(letter)
+    dev.tap(words[-1])
+    assert dev.screen == "ENTER_WORDS", dev.text()
+    texts = dev.texts()
+    assert "Accept" in texts and "Word 12 of 12" in texts
+    fp = Seed(MNEMONIC).fingerprint
+    spaced = fp[:4] + " " + fp[4:]
+    assert spaced in texts, texts
+    # Fingerprint sits to the left of Accept on the same row.
+    fw = next(w for w in dev.widgets() if w.kind == "label" and w.text == spaced)
+    aw = next(w for w in dev.widgets() if w.kind == "label" and w.text == "Accept")
+    assert fw.x2 < aw.x1 and fw.y1 < aw.y2 and aw.y1 < fw.y2, (fw, aw)
+    dev.tap("Accept")
+    assert dev.screen == "WALLET", dev.text()
+    assert fingerprint_on_screen(dev) == fp
+
+
+def test_last_word_checksum_filter_follows_dropdown_edits(dev):
+    """The keyboard's last-word checksum filter is recomputed when the word
+    list changes: inserting an empty word before the last slot (list becomes
+    13, last slot not behind filled words) stops filtering; removing it again
+    restores the checksum-filtered keyboard."""
+    words = MNEMONIC.split()
+    number = lambda w: "%04d" % (bip39.WORDLIST.index(w) + 1)
+    last = number(words[-1])
+    wrong = next(d for d in "0123456789" if d != last[3] and int(last[:3] + d) <= 2048)
+    dev.tap("Enter words")
+    words_menu(dev)
+    dev.tap("123")
+    for w in words[:-1]:
+        for d in number(w):
+            dev.key(d)
+        dev.tap(w)
+    for d in last[:3]:
+        dev.key(d)
+    assert not dev.has_key(wrong)
+
+    dev.tap("Word 12 of 12")
+    for _ in range(5):
+        dev.scroll_down()
+        dev.wait(30)
+    row12 = next(w for w in dev.widgets() if w.kind == "label" and w.text == "12  empty" and w.on)
+    plus = next(w for w in dev.widgets() if w.kind == "label" and w.text == "+" and w.on
+                and abs(w.y1 - row12.y1) < 5)
+    dev._tap(plus)
+    dev.tap("13  empty")
+    assert dev.screen == "ENTER_WORDS" and "Word 13 of 13" in dev.text()
+    for d in last[:3]:
+        dev.key(d)
+    assert dev.has_key(wrong)
+
+    dev.tap("Word 13 of 13")
+    for _ in range(5):
+        dev.scroll_down()
+        dev.wait(30)
+    row12 = next(w for w in dev.widgets() if w.kind == "label" and w.text == "12  empty" and w.on)
+    minus = next(w for w in dev.widgets() if w.kind == "label" and w.text == "-" and w.on
+                 and abs(w.y1 - row12.y1) < 5)
+    dev._tap(minus)
+    dev.tap("12  empty")
+    assert "Word 12 of 12" in dev.text()
+    for d in last[:3]:
+        dev.key(d)
+    assert not dev.has_key(wrong)

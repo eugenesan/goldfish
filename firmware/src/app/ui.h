@@ -139,6 +139,7 @@ void ui_entropy_input(char c); // a dice key ('1'..'6') or coin key ('1' heads, 
 void ui_entropy_accept();      // "I really rolled these" on the made-up warning
 void ui_entropy_restart();     // "Start over" there
 bool ui_enter_word(const char *word);           // tap the suggestion for this word
+bool ui_words_accept();                         // "Accept" on the checked words list: loads the seed
 void ui_word_key(const char *key);              // a key there by its label: a letter, a digit or "Del"
 void ui_words_numbers(bool on);                 // Type by abc | 123 in that menu
 void ui_words_menu();                           // the three dots on New seed, Enter words and Passphrase: the menu

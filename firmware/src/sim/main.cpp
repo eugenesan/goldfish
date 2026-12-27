@@ -513,7 +513,8 @@ static int run_shots(const char *dir) {
         if (!ui_enter_word(w)) { fprintf(stderr, "word %s refused\n", w); return 1; }
     pump(300); save(dir, "27_words_last");
     if (ui_enter_word("zoo")) { fprintf(stderr, "invalid last word accepted\n"); return 1; }
-    if (!ui_enter_word("unique") || ui_current() != UI_WALLET) { fprintf(stderr, "words did not load\n"); return 1; }
+    if (!ui_enter_word("unique") || ui_current() != UI_ENTER_WORDS) { fprintf(stderr, "words did not open confirmation\n"); return 1; }
+    if (!ui_words_accept() || ui_current() != UI_WALLET) { fprintf(stderr, "words did not load\n"); return 1; }
     ui_goto(UI_WALLET_OPTIONS); pump(300); save(dir, "28_menu_backup");
     ui_backup_options(); pump(300); save(dir, "28b_backup_options");
     ui_backup_numbers();
@@ -601,7 +602,8 @@ static int run_shots(const char *dir) {
     ui_goto(UI_HOME);
     ui_seed_entry(UI_ENTER_WORDS, 12);
     for (int i = 0; i < 11; i++) ui_enter_word("abandon");
-    if (!ui_enter_word("about") || ui_current() != UI_WALLET) { fprintf(stderr, "abandon seed did not load\n"); return 1; }
+    if (!ui_enter_word("about") || ui_current() != UI_ENTER_WORDS) { fprintf(stderr, "abandon seed did not open confirmation\n"); return 1; }
+    if (!ui_words_accept() || ui_current() != UI_WALLET) { fprintf(stderr, "abandon seed did not load\n"); return 1; }
     pump(300); save(dir, "35_seed_loaded_link");
     ui_goto(UI_PASSPHRASE); pump(300); save(dir, "36_passphrase_empty");
     ui_turn(); pump(300); save(dir, "36b_passphrase_turned");
@@ -642,7 +644,7 @@ static int run_shots(const char *dir) {
     char ms_words[128];
     snprintf(ms_words, sizeof(ms_words), "%s", MS_MNEMONIC);
     for (char *w = strtok(ms_words, " "); w; w = strtok(nullptr, " ")) ui_enter_word(w);
-    if (ui_current() != UI_WALLET) { fprintf(stderr, "multisig seed did not load\n"); return 1; }
+    if (!ui_words_accept() || ui_current() != UI_WALLET) { fprintf(stderr, "multisig seed did not load\n"); return 1; }
     static uint8_t ms_psbt[4096];
     size_t ms_psbt_len = 0;
     if (wally_base64_to_bytes(MS_PSBT, 0, ms_psbt, sizeof(ms_psbt), &ms_psbt_len) != WALLY_OK) return 1;

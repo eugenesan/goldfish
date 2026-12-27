@@ -1,10 +1,13 @@
 """Nexus UI revisions: SeedKeeper flows over the simulator virtual card
-(PIN 123456, preloaded 12-word seed) and unified-sighash review/signing."""
+(PIN 123456, preloaded 12- and 24-word seeds) and unified-sighash
+review/signing."""
 from flows import connect_wallet, fingerprint_on_screen, load_by_words, review_and_sign
 from hostwallet import Seed, Wallet
 
 
 PIN = "123456"
+SIM_SEED_24 = ("grunt spoon bleak can blush warm farm fame country file argue melody "
+               "future version donor best property labor style sign oppose mixture air weapon")
 
 
 def pin(dev):
@@ -27,6 +30,14 @@ def confirm_card(dev):
     dev.tap("Send PIN")
 
 
+def choose_card_secret(dev, label="Sim seed 12"):
+    """After card login, the virtual card offers its two preloaded masterseeds."""
+    wait_screen(dev, "SK_LOAD_LIST")
+    assert "Choose secret" in dev.text()
+    assert "Sim seed 12" in dev.texts() and "Sim seed 24" in dev.texts()
+    dev.tap(label)
+
+
 def test_seedkeeper_load_from_new_load_seed(dev):
     dev.tap("New / Load seed")
     assert dev.screen == "NEW_SEED"
@@ -35,12 +46,27 @@ def test_seedkeeper_load_from_new_load_seed(dev):
     assert dev.screen == "SK_PIN" and "SeedKeeper PIN" in dev.text()
     pin(dev)
     confirm_card(dev)
+    choose_card_secret(dev, "Sim seed 12")
     wait_screen(dev, "WALLET")
     assert fingerprint_on_screen(dev) == Seed("abandon " * 11 + "about").fingerprint
     # The hamburger menu is still reachable once a seed is loaded (Wallet).
     dev.cmd("tap 220 20")
     assert dev.screen == "HOME_MENU"
     assert "Power off" in dev.texts() and "SeedKeeper" in dev.texts()
+
+
+def test_seedkeeper_loads_preloaded_24_word_seed(dev):
+    """The virtual card also holds a 24-word seed selectable without typing."""
+    dev.tap("New / Load seed")
+    dev.tap("SeedKeeper load")
+    pin(dev)
+    confirm_card(dev)
+    wait_screen(dev, "SK_LOAD_LIST")
+    assert "Sim seed 12" in dev.texts() and "Sim seed 24" in dev.texts()
+    assert "id 0001" in dev.text() and "id 0002" in dev.text()
+    dev.tap("Sim seed 24")
+    wait_screen(dev, "WALLET")
+    assert fingerprint_on_screen(dev) == Seed(SIM_SEED_24).fingerprint
 
 
 def test_seedkeeper_new_reviews_then_loads(dev):
@@ -76,6 +102,7 @@ def test_seedkeeper_pin_accepts_letters(dev):
         dev.key("Del")
     pin(dev)
     confirm_card(dev)
+    choose_card_secret(dev, "Sim seed 12")
     wait_screen(dev, "WALLET")
     assert fingerprint_on_screen(dev) == Seed("abandon " * 11 + "about").fingerprint
 
@@ -95,14 +122,14 @@ def test_seedkeeper_hub_identify_info_and_secrets(dev):
     pin(dev)
     confirm_card(dev)
     wait_screen(dev, "SK_TEXT")
-    assert "Protocol" in dev.text() and "Secrets 1" in dev.text()
+    assert "Protocol" in dev.text() and "Secrets 2" in dev.text()
     dev.tap("Done")
     assert dev.screen == "SK_HUB"
     dev.tap("Secrets")
     pin(dev)
     wait_screen(dev, "SK_SECRETS")
-    assert "Sim seed" in dev.text()
-    dev.tap("Sim seed")
+    assert "Sim seed 12" in dev.texts() and "Sim seed 24" in dev.texts()
+    dev.tap("Sim seed 12")
     assert dev.screen == "SK_SECRET" and "Masterseed" in dev.text() and "0001" in dev.text()
     dev.tap("Delete secret")
     assert "Delete secret?" in dev.text()
@@ -129,7 +156,7 @@ def test_seedkeeper_save_backup(dev):
     pin(dev)
     confirm_card(dev)
     wait_screen(dev, "SK_TEXT")
-    assert "Saved on the card as secret 0002" in dev.text()
+    assert "Saved on the card as secret 0003" in dev.text()
     dev.tap("Done")
     assert dev.screen == "WALLET_OPTIONS"
 

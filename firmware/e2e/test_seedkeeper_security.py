@@ -11,7 +11,7 @@ threads and a card that misbehaves:
 import time
 
 from flows import load_by_words
-from test_nexus_features import confirm_card, pin, wait_screen
+from test_nexus_features import choose_card_secret, confirm_card, pin, wait_screen
 
 PIN = "123456"
 
@@ -66,6 +66,7 @@ def test_seedkeeper_swap_after_login_load_rejected(dev):
     dev.tap("Back")
     assert dev.screen == "SK_PIN"
     pin(dev)
+    choose_card_secret(dev, "Sim seed 12")
     wait_screen(dev, "WALLET", ms=8000)
     a, b = stats(dev)
     assert b == {"pin": 0, "save": 0, "del": 0}, (a, b)
@@ -95,7 +96,7 @@ def test_seedkeeper_swap_after_login_save_rejected(dev):
     dev.tap("Back")
     pin(dev)
     wait_screen(dev, "SK_TEXT", ms=8000)
-    assert "Saved on the card as secret 0002" in dev.text(), dev.text()
+    assert "Saved on the card as secret 0003" in dev.text(), dev.text()
     a, b = stats(dev)
     assert b == {"pin": 0, "save": 0, "del": 0}, (a, b)
     assert a["save"] == 1
@@ -121,6 +122,7 @@ def test_seedkeeper_cancel_discards_load(dev):
     dev.cmd("mock_delay 0")
     dev.tap("SeedKeeper load")
     pin(dev)
+    choose_card_secret(dev, "Sim seed 12")
     wait_screen(dev, "WALLET", ms=8000)
     assert "73c5 da0a" in dev.text()
 
@@ -155,8 +157,8 @@ def test_seedkeeper_swap_before_delete_rejected(dev):
     pin(dev)
     confirm_card(dev)
     wait_screen(dev, "SK_SECRETS", ms=8000)
-    assert "Sim seed" in dev.text()
-    dev.tap("Sim seed")
+    assert "Sim seed 12" in dev.texts() and "Sim seed 24" in dev.texts()
+    dev.tap("Sim seed 12")
     assert dev.screen == "SK_SECRET"
     dev.cmd("mock_drop_next 1")     # drop the delete command and swap to card B
     dev.tap("Delete secret")

@@ -1,5 +1,5 @@
 """A card the user did not accept must never receive the PIN."""
-from test_nexus_features import confirm_card, pin, wait_screen
+from test_nexus_features import choose_card_secret, confirm_card, pin, wait_screen
 from test_seedkeeper_security import open_seedkeeper_hub, stats
 
 
@@ -37,6 +37,7 @@ def test_other_card_after_acceptance_is_asked_again(dev):
     dev.cmd("mock_swap 1")
     start_load(dev)
     confirm_card(dev)
+    choose_card_secret(dev, "Sim seed 12")
     wait_screen(dev, "WALLET", ms=8000)
     dev.cmd("tap 220 20")
     dev.tap("SeedKeeper")

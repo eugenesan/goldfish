@@ -48,14 +48,17 @@ static void test_secure_channel_full_flow(void) {
   TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_verify_pin(&sk, "123456"));
   TEST_ASSERT_EQUAL(1, sk.pin_verified);
 
-  /* The preloaded secret is the zero-entropy 12-word mnemonic. */
+  /* Two preloaded secrets: zero-entropy 12-word and a mixed 24-word seed. */
   kern_seedkeeper_header_t hdrs[8];
   size_t n = 8;
   TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_list_headers(&sk, hdrs, &n));
-  TEST_ASSERT_EQUAL(1, n);
-  TEST_ASSERT_EQUAL_STRING("Sim seed", hdrs[0].label);
+  TEST_ASSERT_EQUAL(2, n);
+  TEST_ASSERT_EQUAL_STRING("Sim seed 12", hdrs[0].label);
+  TEST_ASSERT_EQUAL_STRING("Sim seed 24", hdrs[1].label);
   TEST_ASSERT_EQUAL(SEEDKEEPER_TYPE_MASTERSEED, hdrs[0].type);
   TEST_ASSERT_EQUAL(SEEDKEEPER_SUBTYPE_BIP39, hdrs[0].subtype);
+  TEST_ASSERT_EQUAL(SEEDKEEPER_TYPE_MASTERSEED, hdrs[1].type);
+  TEST_ASSERT_EQUAL(SEEDKEEPER_SUBTYPE_BIP39, hdrs[1].subtype);
 
   uint8_t secret[512];
   size_t secret_len = sizeof(secret);
@@ -81,7 +84,26 @@ static void test_secure_channel_full_flow(void) {
   TEST_ASSERT_EQUAL_HEX8(0x5e, stored[0]);   // standard abandon...about seed
   TEST_ASSERT_EQUAL_HEX8(0xe4, stored[63]);
 
-  /* Import a second BIP39 secret and read it back. */
+  secret_len = sizeof(secret);
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK,
+                    seedkeeper_export_secret(&sk, hdrs[1].id, secret,
+                                             &secret_len));
+  entropy_len = stored_len = pass_len = 0;
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK,
+                    seedkeeper_unpack_bip39(secret, secret_len, entropy,
+                                            sizeof(entropy), &entropy_len,
+                                            pass, sizeof(pass), &pass_len));
+  TEST_ASSERT_EQUAL(32, entropy_len);
+  TEST_ASSERT_EQUAL_HEX8(0x67, entropy[0]);   // Sim seed 24 entropy
+  TEST_ASSERT_EQUAL_HEX8(0x5f, entropy[31]);
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK,
+                    seedkeeper_bip39_master_seed(secret, secret_len, stored,
+                                                 sizeof(stored), &stored_len));
+  TEST_ASSERT_EQUAL(64, stored_len);
+  TEST_ASSERT_EQUAL_HEX8(0xb1, stored[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x56, stored[63]);
+
+  /* Import a third BIP39 secret and read it back. */
   uint8_t payload[128];
   size_t payload_len = 0;
   uint8_t new_entropy[16];
@@ -101,7 +123,7 @@ static void test_secure_channel_full_flow(void) {
   TEST_ASSERT_TRUE(id != hdrs[0].id);
   n = 8;
   TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_list_headers(&sk, hdrs, &n));
-  TEST_ASSERT_EQUAL(2, n);
+  TEST_ASSERT_EQUAL(3, n);
   secret_len = sizeof(secret);
   TEST_ASSERT_EQUAL(SEEDKEEPER_OK,
                     seedkeeper_export_secret(&sk, id, secret, &secret_len));
@@ -110,7 +132,7 @@ static void test_secure_channel_full_flow(void) {
   TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_reset_secret(&sk, id));
   n = 8;
   TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_list_headers(&sk, hdrs, &n));
-  TEST_ASSERT_EQUAL(1, n);
+  TEST_ASSERT_EQUAL(2, n);
 
   /* Card-side generation and the plain-secret helper. */
   uint16_t new_id = 0;
@@ -132,7 +154,7 @@ static void test_secure_channel_full_flow(void) {
 
   kern_seedkeeper_memory_status_t mem;
   TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_memory_status(&sk, &mem));
-  TEST_ASSERT_EQUAL(1, mem.nb_secrets);
+  TEST_ASSERT_EQUAL(2, mem.nb_secrets);
 
   kern_nfc_close(&nfc);
 }

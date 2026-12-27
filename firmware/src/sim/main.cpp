@@ -441,6 +441,9 @@ static int run_shots(const char *dir) {
     ui_goto(UI_NEW_SEED); pump(300);
     ui_sk_begin_load(); pump(300); save(dir, "1r_sk_load_pin");
     pin();
+    if (!wait_sk([] { return ui_current() == UI_SK_LOAD_LIST || ui_current() == UI_SK_ERROR; }, "SeedKeeper load list")) return 1;
+    if (ui_current() != UI_SK_LOAD_LIST) { fprintf(stderr, "SeedKeeper load did not list secrets (screen %d)\n", ui_current()); return 1; }
+    ui_sk_choose_secret(0);
     if (!wait_sk([] { return ui_current() == UI_WALLET || ui_current() == UI_SK_ERROR; }, "SeedKeeper load")) return 1;
     if (ui_current() != UI_WALLET || !wallet_has_seed()) { fprintf(stderr, "SeedKeeper load did not load (screen %d)\n", ui_current()); return 1; }
     pump(300); save(dir, "1s_sk_loaded");

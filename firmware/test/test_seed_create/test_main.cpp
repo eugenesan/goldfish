@@ -183,6 +183,20 @@ void test_word_indexes() {
     TEST_ASSERT_EQUAL_UINT16_ARRAY(want, idx, 12);
 }
 
+// BIP-39 words are 3 to 8 letters (maximum 8). The Disk layout capacity is
+// covered by the e2e tests: a 24-word seed of eight-letter words needs three
+// sides with Standard (spaces and separators included).
+void test_bip39_word_lengths() {
+    int max_len = 0;
+    for (int i = 0; i < 2048; i++) {
+        const int len = (int)strlen(seed_word(i));
+        TEST_ASSERT_GREATER_OR_EQUAL(3, len);
+        TEST_ASSERT_LESS_OR_EQUAL(8, len);
+        if (len > max_len) max_len = len;
+    }
+    TEST_ASSERT_EQUAL(8, max_len);
+}
+
 // Our wordlist table is the one libwally uses for mnemonics.
 void test_wordlist_matches_libwally() {
     for (int i = 0; i < 2048; i++) {
@@ -242,6 +256,7 @@ int main() {
     RUN_TEST(test_prefix);
     RUN_TEST(test_final_word);
     RUN_TEST(test_word_indexes);
+    RUN_TEST(test_bip39_word_lengths);
     RUN_TEST(test_wordlist_matches_libwally);
     RUN_TEST(test_bip39_vectors);
     return UNITY_END();

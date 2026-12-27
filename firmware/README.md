@@ -324,7 +324,7 @@ it has been scrolled to its end), and the fingerprint to write on the backup ("S
 wipes it and opens Enter words at the seed's length (12 or 24), so the seed is loaded from what you wrote, which checks the backup; since the seed is forgotten there, it asks first ("Wrote it all down?"). Use now loads the seed (-> Wallet) without that check, so it asks too ("Use without testing?": a mistake in the backup could lose the funds).
 
 Back up lists the ways to copy a seed off the device: Words, SeedQR,
-Word numbers and Hole punch. It is in Wallet options, for whatever seed is loaded; Seed ready
+Word numbers, Hole punch, Disk and SeedKeeper. It is in Wallet options, for whatever seed is loaded; Seed ready
 says so for a seed just made. Each way starts with the offline
 warning.
 
@@ -351,6 +351,32 @@ quarter's digit in its corner; and its back. The drawing is a guide to how
 many dots go where, not to scale; `washer.cpp` has the layout. The arrow at
 the bottom goes one side back; Back in the top bar leaves for the Back up menu,
 and past the first side asks first, since Hole punch starts at washer 1 again.
+
+Disk lays the seed out for a MicroSeed-style disk using rows of 60
+characters and 1 or 2 rows per side. The three-dot menu chooses Layout
+(Standard or Compact), Rows (1 or 2), Pad 0 (Yes or No) and Spread (Yes or
+No). Standard writes each word as `NN word` with spaces between words
+(`01 crew 02 marble ...`; "Pad 0" off drops the leading zeros: `1 crew 2
+marble ...`) and counts those spaces in the 60-character rows; on screen the
+number and word are drawn in fixed columns so words stay aligned even with
+Pad 0 off. Compact writes the first four letters of each word (`crew marb
+priv ...`). Both use the same `mono_22` word size as Back up -> Words; Compact
+shows four-letter words in two columns with a fixed gray number column and a
+visible space after the number. Tapping a word turns it into a green pill to
+mark it as written; tapping again clears it. Spread Yes balances words evenly
+across sides and splits each side's words evenly across its rows (e.g. 6+6);
+Spread No packs rows to capacity to use fewer rows/sides (e.g. 8+4 instead of
+6+6 for short words). Most seeds fit the two sides (240 characters): for
+example a random 24-word mnemonic averages about 234 characters, and the
+worst valid seed (24 eight-letter words, 192 letters plus 48 digits and 47
+spaces) is 287 characters with Pad 0 on and 278 with it off, which needs a
+third side. If Standard needs more than two sides with Pad 0 on, Pad 0 is
+disabled automatically and the layout is rebuilt; if it still needs more than
+two sides, the third side (and any beyond it) is drawn in red as a warning.
+All sides are shown in one scrollable list; each row has a rounded header
+showing `Side 1/2 · Row 1/2` on the left and `n/60` on the right, gray with
+black text normally and red with white text on an over-capacity side; Done is
+pinned at the bottom.
 
 SeedQR copies the seed onto a paper
 QR card: a Compact SeedQR (21×21 for 12 words, 25×25 for 24)

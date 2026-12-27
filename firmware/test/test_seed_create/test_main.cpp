@@ -183,6 +183,24 @@ void test_word_indexes() {
     TEST_ASSERT_EQUAL_UINT16_ARRAY(want, idx, 12);
 }
 
+// Every BIP-39 word fits the MicroSeed disk Standard layout: at most 8
+// letters, so a 24-word seed with two-digit prefixes is at most
+// 24 * (2 + 8) = 240 chars = four 60-char rows = two sides (two rows each).
+// The UI packs tokens with no separator, so this bound covers the whole word
+// set and a 24-word Standard backup never needs a third side.
+void test_bip39_words_fit_microseed_standard() {
+    int max_len = 0;
+    for (int i = 0; i < 2048; i++) {
+        const int len = (int)strlen(seed_word(i));
+        TEST_ASSERT_GREATER_OR_EQUAL(3, len);
+        TEST_ASSERT_LESS_OR_EQUAL(8, len);
+        if (len > max_len) max_len = len;
+    }
+    TEST_ASSERT_EQUAL(8, max_len);
+    TEST_ASSERT_EQUAL(240, 24 * (2 + max_len));
+    TEST_ASSERT_EQUAL(2, (24 * (2 + max_len) + 119) / 120);   // 120 chars per side (2 rows)
+}
+
 // Our wordlist table is the one libwally uses for mnemonics.
 void test_wordlist_matches_libwally() {
     for (int i = 0; i < 2048; i++) {
@@ -242,6 +260,7 @@ int main() {
     RUN_TEST(test_prefix);
     RUN_TEST(test_final_word);
     RUN_TEST(test_word_indexes);
+    RUN_TEST(test_bip39_words_fit_microseed_standard);
     RUN_TEST(test_wordlist_matches_libwally);
     RUN_TEST(test_bip39_vectors);
     return UNITY_END();

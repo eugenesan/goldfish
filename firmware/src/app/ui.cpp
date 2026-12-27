@@ -490,13 +490,13 @@ void ui_turn() {
 }
 // New seed's, Enter words' and Passphrase's menu button: three small dots stacked at the
 // right end of the bar, no heavier than the back arrow (ui_words_menu).
-static void menu_dots(lv_obj_t *bar) {
+static void menu_dots_cb(lv_obj_t *bar, lv_event_cb_t cb) {
     lv_obj_t *menu = lv_button_create(bar);
     lv_obj_remove_style_all(menu);
     lv_obj_set_size(menu, TURN_W, 44);
     lv_obj_align(menu, LV_ALIGN_RIGHT_MID, -2, 2);
     lv_obj_set_ext_click_area(menu, 8);
-    lv_obj_add_event_cb(menu, [](lv_event_t *) { ui_words_menu(); }, LV_EVENT_CLICKED, nullptr);
+    lv_obj_add_event_cb(menu, cb, LV_EVENT_CLICKED, nullptr);
     for (int i = -1; i <= 1; i++) {
         lv_obj_t *dot = lv_obj_create(menu);
         lv_obj_remove_style_all(dot);
@@ -508,6 +508,8 @@ static void menu_dots(lv_obj_t *bar) {
         lv_obj_align(dot, LV_ALIGN_CENTER, 0, i * 6);
     }
 }
+static void words_menu_click_cb(lv_event_t *) { ui_words_menu(); }
+static void menu_dots(lv_obj_t *bar) { menu_dots_cb(bar, words_menu_click_cb); }
 
 // Battery indication (ported from kern's ui/battery.c): LVGL battery
 // symbol + charge bolt, refreshed every 2 s.  The bolt uses the 8px
@@ -2395,7 +2397,7 @@ static uint8_t qr_buf[qrcodegen_BUFFER_LEN_FOR_VERSION(2)];   // the pending see
 static int qr_n;                         // modules per side, 0: none
 static int block_i;
 static bool backup_existing;             // backing up the loaded seed, not a new one
-static int backup_kind;                  // what the warning leads to: 0 the words, 1 the QR card, 2 word numbers, 3 hole punch
+static int backup_kind;                  // what the warning leads to: 0 words, 1 QR card, 2 word numbers, 3 hole punch, 5 disk
 static bool backup_menu;                 // started from the Back up menu: Cancel and the last step go back there
 static int punch_step, punch_i;          // hole punch: which page before the washers, which washer
 static bool punch_back;                  // its back, after its front
@@ -2421,6 +2423,21 @@ static char txt_words[24][12], txt_field[16], txt_sugg[WORD_SUGG][12], txt_tail[
 // Word editor dropdown rows (word or "empty", with its place); wiped with the seed.
 static char word_list_text[24][24];
 static char word_confirm_fp[10];          // spaced fingerprint beside Accept
+// Disk backup layout: MicroSeed rows of 60 chars, up to 24 rows x 64 chars.
+static bool disk_compact;                // compact: 4-letter words; 60x2 fits 24 on one side
+static bool disk_pad_zero = true;        // standard layout: "01 word" vs "1 word"
+static bool disk_spread = true;          // spread evenly across rows/sides vs compress rows
+static int disk_sides, disk_rows_n;
+static int disk_rows_per_side = 2;
+static uint8_t disk_row_start[24], disk_row_count[24];   // words (global index start/count) per row
+static uint8_t disk_row_side[24], disk_row_in_side[24], disk_side_rows[24];
+static uint32_t disk_written;            // bit per word index: tapped as written
+static uint32_t disk_over_mask;          // words on sides beyond the two-side disk capacity
+static bool disk_layout_pad;             // Pad 0 for the layout pass being built
+static char disk_rows[24][64];           // unwrapped row text, wiped by new_seed_wipe
+static char disk_cells[24][16];          // word cells, wiped with the seed
+static char disk_nums[24][4];            // gray compact word numbers, wiped with the seed
+static char disk_labels[24][24];         // displayed "NN word" label text, wiped with the seed
 
 // ---------------------------------------------------------------- written page
 // Written words on Scan seed: one still of the written backup (platform_camera_still), its
@@ -2524,9 +2541,26 @@ static void new_seed_wipe() {
     secure_zero(txt_tail, sizeof(txt_tail));
     secure_zero(word_list_text, sizeof(word_list_text));
     secure_zero(word_confirm_fp, sizeof(word_confirm_fp));
+    secure_zero(disk_rows, sizeof(disk_rows));
+    secure_zero(disk_cells, sizeof(disk_cells));
+    secure_zero(disk_nums, sizeof(disk_nums));
+    secure_zero(disk_labels, sizeof(disk_labels));
+    secure_zero(disk_row_start, sizeof(disk_row_start));
+    secure_zero(disk_row_count, sizeof(disk_row_count));
+    secure_zero(disk_row_side, sizeof(disk_row_side));
+    secure_zero(disk_row_in_side, sizeof(disk_row_in_side));
+    secure_zero(disk_side_rows, sizeof(disk_side_rows));
     for (int i = 0; i < 24; i++) word_idx[i] = WORD_EMPTY;
     entropy_n = word_n = qr_n = block_i = 0;
     word_len = new_words;
+    disk_compact = false;
+    disk_sides = disk_rows_n = 0;
+    disk_rows_per_side = 2;
+    disk_pad_zero = true;
+    disk_spread = true;
+    disk_written = 0;
+    disk_over_mask = 0;
+    disk_layout_pad = true;
     backup_existing = backup_menu = drawing = final_flips = child_seed = child_out = child_compact = false;
     backup_kind = 0;
     punch_step = punch_i = 0;
@@ -2586,6 +2620,23 @@ static void backup_start(int kind) {
     backup_kind = kind;
     punch_step = punch_i = 0;
     punch_back = false;
+    disk_compact = false;
+    disk_sides = disk_rows_n = 0;
+    disk_rows_per_side = 2;
+    disk_pad_zero = true;
+    disk_spread = true;
+    disk_written = 0;
+    disk_over_mask = 0;
+    disk_layout_pad = true;
+    secure_zero(disk_rows, sizeof(disk_rows));
+    secure_zero(disk_cells, sizeof(disk_cells));
+    secure_zero(disk_nums, sizeof(disk_nums));
+    secure_zero(disk_labels, sizeof(disk_labels));
+    secure_zero(disk_row_start, sizeof(disk_row_start));
+    secure_zero(disk_row_count, sizeof(disk_row_count));
+    secure_zero(disk_row_side, sizeof(disk_row_side));
+    secure_zero(disk_row_in_side, sizeof(disk_row_in_side));
+    secure_zero(disk_side_rows, sizeof(disk_side_rows));
     backup_menu = true;
     ui_goto(UI_BACKUP_WARNING);
 }
@@ -2595,12 +2646,16 @@ void ui_backup_loaded() {
 void ui_backup_numbers() {
     if (backup_take_loaded()) backup_start(2);
 }
+void ui_backup_disk() {
+    if (backup_take_loaded()) backup_start(5);
+}
 void ui_backup_punch() {
     if (backup_take_loaded()) backup_start(3);
 }
 static void backup_words_cb(lv_event_t *) { backup_start(0); }
 static void backup_existing_cb(lv_event_t *) { backup_start(1); }
 static void backup_numbers_cb(lv_event_t *) { backup_start(2); }
+static void backup_disk_cb(lv_event_t *) { backup_start(5); }
 static void backup_punch_cb(lv_event_t *) { backup_start(3); }
 // Leaving the Back up menu: back to Wallet options, where it was opened.
 static void backup_exit_cb(lv_event_t *) { ui_goto(UI_WALLET_OPTIONS); }
@@ -4195,6 +4250,7 @@ static void build_backup_warning() {
     lv_obj_align(text(scr, child_out ? "Keep it private" : "Keep it offline", &rethink_24, TEXT), LV_ALIGN_TOP_MID, 0, 118);
     lv_obj_align(para(scr, child_out ? "Anyone with this QR can take the child's bitcoin.\nScan it only with the wallet you'll use."
                            : backup_kind == 4 ? "Anyone with this card can spend your bitcoin.\nKeep the card safe and never write the PIN on it."
+                           : backup_kind == 5 ? "Anyone with this disk can take your bitcoin.\nKeep it safe and never show it to anyone else."
                            : backup_kind == 3 ? "Anyone with these dots can take your bitcoin.\nNever photograph them or draw them anywhere else."
                            : backup_kind == 2 ? "Anyone with these numbers can take your bitcoin.\nNever photograph them or type them anywhere else."
                            : backup_kind == 1 ? "Anyone with this QR can take your bitcoin.\nNever photograph it or scan it anywhere else."
@@ -4208,6 +4264,7 @@ static void build_backup_warning() {
                               : btn_ghost(scr, "Discard", backup_cancel_cb, nullptr, TEXT),
                 btn_primary(scr, "I understand", go_cb,
                             GO(child_out ? UI_CHILD_QR : backup_kind == 4 ? UI_SK_LABEL
+                               : backup_kind == 5 ? UI_BACKUP_DISK
                                : backup_kind == 3 ? UI_BACKUP_PUNCH_INTRO : backup_kind == 2 ? UI_BACKUP_NUMBERS
                                : backup_kind == 1 ? UI_BACKUP_QR : UI_BACKUP_WORDS)));
     show(scr);
@@ -4496,21 +4553,35 @@ static void build_backup_options() {
     lv_obj_t *scr = screen();
     backup_kind = 0;
     topbar(scr, "Back up", backup_exit_cb);
-    const int RH = 52, STEP = RH + 1;
+    const int RH = 44, STEP = RH + 1;
     struct Row { const char *icon, *title, *sub; lv_event_cb_t cb; };
     const Row rows[] = {
         {ICON_SIGN, "Words", "On paper or in metal", backup_words_cb},
         {ICON_QR, "SeedQR", "Copy it onto a card", backup_existing_cb},
         {ICON_HASH, "Word numbers", "For a metal backup", backup_numbers_cb},
         {ICON_WASHER, "Hole punch", "Dots in steel washers", backup_punch_cb},
+        {ICON_WASHER, "Disk", "MicroSeed layout", backup_disk_cb},
         {ICON_SHIELD, "SeedKeeper", "Save to a card", sk_save_cb},
     };
     const bool sk = backup_existing && wallet_has_seed();
-    const int n = sk ? 5 : 4;
-    lv_obj_t *c = card(scr, CW, n * STEP - 1);
+    const int n = sk ? 6 : 5;
+    // The list scrolls so all six fit on the 240x320 logical screen as well
+    // as on the 426-row Nexus canvas (where they all fit without scrolling).
+    lv_obj_t *list = lv_obj_create(scr);
+    lv_obj_remove_style_all(list);
+    lv_obj_set_size(list, W, H - BAR);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, BAR);
+    lv_obj_set_style_pad_hor(list, M, 0);
+    lv_obj_set_style_pad_top(list, 2, 0);
+    lv_obj_set_style_pad_bottom(list, M, 0);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_style_width(list, 3, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(list, TEXT_3, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(list, LV_OPA_COVER, LV_PART_SCROLLBAR);
+    lv_obj_t *c = card(list, CW, n * STEP - 1);
     lv_obj_set_style_pad_all(c, 0, 0);
     lv_obj_set_style_clip_corner(c, true, 0);
-    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, BAR + 2);
     for (int i = 0; i < n; i++) {
         if (i) divider(c, i * STEP - 1);
         lv_obj_t *r = list_row(c, rows[i].icon, rows[i].title, rows[i].sub, rows[i].cb, nullptr);
@@ -4547,6 +4618,481 @@ static void build_backup_numbers() {
         lv_obj_align(t, LV_ALIGN_TOP_LEFT, 40, w * 44 + 2);
         lv_obj_align(text(c, seed_word(idx[w]), &inter_13, TEXT_3, LV_TEXT_ALIGN_RIGHT), LV_ALIGN_TOP_RIGHT, 0, w * 44 + 8);
         if (w) divider(c, w * 44 - 6);
+    }
+    secure_zero(idx, sizeof(idx));
+    place_bottom(btn_primary(scr, "Done", backup_exit_cb));
+    show(scr);
+}
+
+// ---------------------------------------------------------------- disk backup
+// MicroSeed layout: up to 2 rows of 60 characters per side. Standard writes
+// each word as "NN word" (or "N word" with zero padding off), with spaces
+// between numbers/words and between words; compact writes the first four
+// letters in fixed 5-character places ("abcd abcd ..."). Spread Yes balances
+// words evenly across the minimum sides and their rows; Spread No packs rows
+// greedily. The rows are drawn as word cells in two columns so words never
+// wrap mid-word.
+static void disk_std_token(char *buf, size_t cap, const uint16_t *idx, int j) {
+    if (disk_layout_pad) snprintf(buf, cap, "%02d %s", j + 1, seed_word(idx[j]));
+    else snprintf(buf, cap, "%d %s", j + 1, seed_word(idx[j]));
+}
+static int disk_std_token_len(const uint16_t *idx, int j) {
+    char tok[20];
+    disk_std_token(tok, sizeof(tok), idx, j);
+    return (int)strlen(tok);
+}
+
+// Rows needed for words [start, end), stopping early once past `limit` (0 = no limit).
+static int disk_std_rows_needed(const uint16_t *idx, int start, int end, int chars, int limit) {
+    int rows = 0, fill = 0;
+    for (int j = start; j < end; j++) {
+        const int tl = disk_std_token_len(idx, j);
+        if (fill == 0) { rows++; fill = tl; }
+        else if (fill + 1 + tl <= chars) fill += 1 + tl;
+        else { rows++; fill = tl; }
+        if (limit && rows > limit) return rows;
+    }
+    return rows;
+}
+
+static void disk_mark_row(int row, int side, int row_no) {
+    disk_row_side[row] = uint8_t(side);
+    disk_row_in_side[row] = uint8_t(row_no);
+}
+
+static void disk_push_std_row(const uint16_t *idx, int start, int end) {
+    if (disk_rows_n >= 24 || start >= end) return;
+    char *out = disk_rows[disk_rows_n];
+    size_t len = 0;
+    for (int j = start; j < end; j++) {
+        char tok[20];
+        disk_std_token(tok, sizeof(tok), idx, j);
+        const size_t tl = strlen(tok);
+        if (j > start) out[len++] = ' ';
+        memcpy(out + len, tok, tl);
+        len += tl;
+        out[len] = 0;
+    }
+    disk_row_start[disk_rows_n] = uint8_t(start);
+    disk_row_count[disk_rows_n] = uint8_t(end - start);
+    disk_rows_n++;
+}
+
+static void disk_emit_standard(const uint16_t *idx, int start, int end, int chars) {
+    int j = start;
+    while (j < end && disk_rows_n < 24) {
+        const int first = j;
+        char *out = disk_rows[disk_rows_n];
+        size_t len = 0;
+        while (j < end) {
+            char tok[20];
+            disk_std_token(tok, sizeof(tok), idx, j);
+            const size_t tl = strlen(tok);
+            if (j == first) {
+                memcpy(out, tok, tl);
+                len = tl;
+                j++;
+            } else if (len + 1 + tl <= (size_t)chars) {
+                out[len++] = ' ';
+                memcpy(out + len, tok, tl);
+                len += tl;
+                j++;
+            } else {
+                break;
+            }
+            out[len] = 0;
+        }
+        disk_row_start[disk_rows_n] = uint8_t(first);
+        disk_row_count[disk_rows_n] = uint8_t(j - first);
+        disk_rows_n++;
+    }
+}
+
+static void disk_emit_compact(const uint16_t *idx, int start, int end, int chars) {
+    const int slots = chars / 5;
+    int j = start;
+    while (j < end && disk_rows_n < 24) {
+        const int first = j;
+        char *out = disk_rows[disk_rows_n];
+        size_t len = 0;
+        for (int s = 0; s < slots && j < end; s++, j++) {
+            const char *w = seed_word(idx[j]);
+            char ab[5];
+            int k = 0;
+            while (k < 4 && w[k]) { ab[k] = w[k]; k++; }
+            ab[k] = 0;
+            len += (size_t)snprintf(out + len, sizeof(disk_rows[disk_rows_n]) - len,
+                                    s == 0 ? "%s" : " %s", ab);
+        }
+        disk_row_start[disk_rows_n] = uint8_t(first);
+        disk_row_count[disk_rows_n] = uint8_t(j - first);
+        disk_rows_n++;
+    }
+}
+
+// Emit one standard side as one or two evenly split rows when Spread is on.
+static void disk_emit_std_side(const uint16_t *idx, int side, int start, int end, int chars, int rows_max) {
+    const int m = end - start;
+    if (rows_max <= 1 || m <= 1) {
+        const int r0 = disk_rows_n;
+        disk_push_std_row(idx, start, end);
+        if (disk_rows_n > r0) disk_mark_row(r0, side, 1);
+        return;
+    }
+    int best = -1, best_diff = 1000;
+    for (int e = start + 1; e < end; e++) {
+        if (disk_std_rows_needed(idx, start, e, chars, 1) > 1) continue;
+        if (disk_std_rows_needed(idx, e, end, chars, 1) > 1) continue;
+        const int d = abs((e - start) - (end - e));
+        if (d < best_diff) { best = e; best_diff = d; }
+    }
+    if (best >= 0) {
+        const int r0 = disk_rows_n;
+        disk_push_std_row(idx, start, best);
+        disk_push_std_row(idx, best, end);
+        if (disk_rows_n > r0) disk_mark_row(r0, side, 1);
+        if (disk_rows_n > r0 + 1) disk_mark_row(r0 + 1, side, 2);
+    } else {
+        const int r0 = disk_rows_n;
+        disk_emit_standard(idx, start, end, chars);
+        for (int r = r0; r < disk_rows_n; r++) disk_mark_row(r, side, r - r0 + 1);
+    }
+}
+
+static int disk_layout_build(const uint16_t *idx, int n, int rows_max, bool pad_zero) {
+    secure_zero(disk_rows, sizeof(disk_rows));
+    secure_zero(disk_row_start, sizeof(disk_row_start));
+    secure_zero(disk_row_count, sizeof(disk_row_count));
+    secure_zero(disk_row_side, sizeof(disk_row_side));
+    secure_zero(disk_row_in_side, sizeof(disk_row_in_side));
+    secure_zero(disk_side_rows, sizeof(disk_side_rows));
+    disk_rows_n = 0;
+    disk_sides = 0;
+    disk_layout_pad = pad_zero;
+    const int chars = 60;
+    if (disk_compact) {
+        const int slots = chars / 5;
+        if (!disk_spread) {
+            disk_emit_compact(idx, 0, n, chars);
+            disk_sides = (disk_rows_n + rows_max - 1) / rows_max;
+            for (int r = 0; r < disk_rows_n; r++)
+                disk_mark_row(r, r / rows_max + 1, r % rows_max + 1);
+        } else {
+            const int cap = slots * rows_max;
+            int sides = (n + cap - 1) / cap;
+            if (sides < 1) sides = 1;
+            const int base = n / sides, rem = n % sides;
+            int pos = 0;
+            for (int s = 0; s < sides; s++) {
+                const int cnt = base + (s < rem ? 1 : 0);
+                const int rcount = cnt < rows_max ? cnt : rows_max;
+                const int rbase = cnt / rcount, rrem = cnt % rcount;
+                for (int r = 0; r < rcount; r++) {
+                    const int rc = rbase + (r < rrem ? 1 : 0);
+                    const int r0 = disk_rows_n;
+                    disk_emit_compact(idx, pos, pos + rc, chars);
+                    if (disk_rows_n > r0) disk_mark_row(r0, s + 1, r + 1);
+                    pos += rc;
+                }
+            }
+            disk_sides = sides;
+        }
+    } else if (!disk_spread) {
+        // Compress: fill each 60-char row, then group rows into sides.
+        disk_emit_standard(idx, 0, n, chars);
+        disk_sides = (disk_rows_n + rows_max - 1) / rows_max;
+        for (int r = 0; r < disk_rows_n; r++)
+            disk_mark_row(r, r / rows_max + 1, r % rows_max + 1);
+    } else {
+        int min_sides[25];
+        min_sides[n] = 0;
+        for (int i = n - 1; i >= 0; i--) {
+            min_sides[i] = n + 1;
+            for (int end = i + 1; end <= n; end++) {
+                if (disk_std_rows_needed(idx, i, end, chars, rows_max) <= rows_max) {
+                    const int v = 1 + min_sides[end];
+                    if (v < min_sides[i]) min_sides[i] = v;
+                }
+            }
+        }
+        int sides = min_sides[0];
+        if (sides < 1 || sides > n) sides = 1;
+        bool equal_ok = n % sides == 0;
+        if (equal_ok) {
+            const int per = n / sides;
+            for (int s = 0; s < sides; s++)
+                if (disk_std_rows_needed(idx, s * per, (s + 1) * per, chars, rows_max) > rows_max) equal_ok = false;
+        }
+        if (equal_ok) {
+            const int per = n / sides;
+            for (int s = 0; s < sides; s++)
+                disk_emit_std_side(idx, s + 1, s * per, (s + 1) * per, chars, rows_max);
+        } else {
+            int start = 0;
+            for (int s = 0; s < sides; s++) {
+                const int rem_sides = sides - s;
+                int end = n;
+                if (rem_sides > 1) {
+                    const int desired = int(((long long)(s + 1) * n + sides / 2) / sides);
+                    const int lo = start + 1, hi = n - (rem_sides - 1);
+                    int best = -1, best_diff = 1000;
+                    for (int e = lo; e <= hi; e++) {
+                        if (disk_std_rows_needed(idx, start, e, chars, rows_max) > rows_max) continue;
+                        if (min_sides[e] > rem_sides - 1) continue;
+                        const int d = abs(e - desired);
+                        if (d < best_diff) { best = e; best_diff = d; }
+                    }
+                    end = best >= 0 ? best : lo;
+                }
+                disk_emit_std_side(idx, s + 1, start, end, chars, rows_max);
+                start = end;
+            }
+        }
+        disk_sides = sides;
+    }
+    for (int r = 0; r < disk_rows_n; r++) {
+        const int side = disk_row_side[r];
+        if (side >= 1 && side <= 24) disk_side_rows[side - 1]++;
+    }
+    return disk_sides;
+}
+
+static void disk_build_layout() {
+    secure_zero(disk_cells, sizeof(disk_cells));
+    secure_zero(disk_nums, sizeof(disk_nums));
+    secure_zero(disk_labels, sizeof(disk_labels));
+    disk_over_mask = 0;
+    uint16_t idx[24];
+    const int n = seed_word_indexes(pending, idx);
+    if (n <= 0) { secure_zero(idx, sizeof(idx)); return; }
+    const int rows_max = disk_rows_per_side == 1 ? 1 : 2;
+    int sides = disk_layout_build(idx, n, rows_max, disk_pad_zero);
+    // Standard: with Pad 0 on, try dropping the leading zero before warning
+    // that a seed needs a third side. The switch is remembered for the screen
+    // and menu; Pad 0 off saves nine characters on a 24-word seed.
+    if (!disk_compact && sides > 2 && disk_pad_zero) {
+        disk_pad_zero = false;
+        sides = disk_layout_build(idx, n, rows_max, false);
+    }
+    // Anything past the two sides of a disk is drawn in red as a warning.
+    if (sides > 2) {
+        for (int r = 0; r < disk_rows_n; r++) {
+            if (disk_row_side[r] <= 2) continue;
+            const int first = disk_row_start[r], count = disk_row_count[r];
+            for (int j = 0; j < count && first + j < 24; j++)
+                disk_over_mask |= 1u << (first + j);
+        }
+    }
+    secure_zero(idx, sizeof(idx));
+}
+
+static void disk_menu_cb(lv_event_t *e) {
+    const intptr_t what = (intptr_t)lv_event_get_user_data(e);
+    ask_close();
+    if (ui_current() != UI_BACKUP_DISK) return;
+    if (what == 1 || what == 2) {
+        if (disk_rows_per_side != what) {
+            disk_rows_per_side = (int)what;
+            ui_goto(UI_BACKUP_DISK);
+        }
+    } else if (what == 10 || what == 11) {
+        const bool pad = what == 11;
+        if (disk_pad_zero != pad) {
+            disk_pad_zero = pad;
+            ui_goto(UI_BACKUP_DISK);
+        }
+    } else if (what == 20 || what == 21) {
+        const bool compact = what == 21;
+        if (disk_compact != compact) {
+            disk_compact = compact;
+            ui_goto(UI_BACKUP_DISK);
+        }
+    } else if (what == 30 || what == 31) {
+        const bool spread = what == 31;
+        if (disk_spread != spread) {
+            disk_spread = spread;
+            ui_goto(UI_BACKUP_DISK);
+        }
+    }
+}
+
+static void disk_menu_open();
+static void disk_menu_click_cb(lv_event_t *) { disk_menu_open(); }
+static void disk_menu_open() {
+    if (ui_current() != UI_BACKUP_DISK) return;
+    ask_close();
+    menu_scrim = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(menu_scrim);
+    lv_obj_set_size(menu_scrim, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(menu_scrim, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(menu_scrim, LV_OPA_30, 0);
+    lv_obj_add_flag(menu_scrim, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(menu_scrim, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(menu_scrim, [](lv_event_t *) { ask_close(); }, LV_EVENT_CLICKED, nullptr);
+    constexpr int IN = 196, ROW = 44;
+    lv_obj_t *c = card(menu_scrim, IN + 16, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_all(c, 8, 0);
+    lv_obj_set_style_pad_row(c, 0, 0);
+    lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
+    lv_obj_align(c, LV_ALIGN_TOP_RIGHT, -6, BAR - 4);
+    auto pair = [&](const char *label, const char *a, const char *b, intptr_t va, intptr_t vb, bool second, int segw) {
+        lv_obj_t *row = lv_obj_create(c);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_size(row, IN, ROW);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_align(text(row, label, &inter_15, TEXT), LV_ALIGN_LEFT_MID, 6, 0);
+        lv_obj_t *sw = lv_obj_create(row);
+        lv_obj_remove_style_all(sw);
+        lv_obj_remove_flag(sw, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(sw, 2 * segw + 4, 32);
+        lv_obj_align(sw, LV_ALIGN_RIGHT_MID, -2, 0);
+        lv_obj_set_style_radius(sw, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(sw, SURFACE_2, 0);
+        lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, 0);
+        for (int i = 0; i < 2; i++) {
+            const bool on = (i == 1) == second;
+            lv_obj_t *k = lv_button_create(sw);
+            lv_obj_remove_style_all(k);
+            lv_obj_set_size(k, segw, 28);
+            lv_obj_align(k, i ? LV_ALIGN_RIGHT_MID : LV_ALIGN_LEFT_MID, i ? -2 : 2, 0);
+            lv_obj_set_ext_click_area(k, 6);
+            lv_obj_set_style_radius(k, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(k, ACCENT_DIM, 0);
+            lv_obj_set_style_bg_opa(k, on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+            lv_obj_add_event_cb(k, disk_menu_cb, LV_EVENT_CLICKED, (void *)(i ? vb : va));
+            lv_obj_center(text(k, i ? b : a, &inter_13, on ? ACCENT : TEXT_2));
+        }
+    };
+    pair("Layout", "Standard", "Compact", 20, 21, disk_compact, 64);
+    pair("Rows", "1", "2", 1, 2, disk_rows_per_side == 2, 40);
+    pair("Pad 0", "No", "Yes", 10, 11, disk_pad_zero, 40);
+    pair("Spread", "No", "Yes", 30, 31, disk_spread, 40);
+}
+
+
+// One object per word cell: drawn in custom draw to stay inside LVGL's heap
+// on the 24-word list, and tappable to toggle its green written pill.
+static void disk_cell_draw_cb(lv_event_t *e) {
+    lv_obj_t *cell = lv_event_get_target_obj(e);
+    const int wi = (int)(intptr_t)lv_event_get_user_data(e);
+    if (wi < 0 || wi >= 24) return;
+    lv_layer_t *layer = lv_event_get_layer(e);
+    lv_area_t a;
+    lv_obj_get_coords(cell, &a);
+    const bool on = ((disk_written >> wi) & 1u) != 0;
+    if (on) {
+        lv_draw_rect_dsc_t r;
+        lv_draw_rect_dsc_init(&r);
+        r.bg_color = GREEN_DIM;
+        r.bg_opa = LV_OPA_COVER;
+        r.radius = 10;
+        lv_draw_rect(layer, &r, &a);
+    }
+    constexpr int num_w = 28, num_gap = 6;
+    const bool over = ((disk_over_mask >> wi) & 1u) != 0;
+    lv_draw_label_dsc_t d;
+    lv_draw_label_dsc_init(&d);
+    d.font = &mono_22;
+    d.text = disk_nums[wi];
+    d.color = on ? GREEN : over ? RED : (disk_compact ? TEXT_3 : TEXT);
+    d.align = LV_TEXT_ALIGN_RIGHT;
+    lv_area_t na = {a.x1, a.y1, a.x1 + num_w - 1, a.y2};
+    lv_draw_label(layer, &d, &na);
+    d.text = disk_cells[wi];
+    d.color = on ? GREEN : over ? RED : TEXT;
+    d.align = LV_TEXT_ALIGN_LEFT;
+    lv_area_t wa = {a.x1 + num_w + num_gap, a.y1, a.x2, a.y2};
+    lv_draw_label(layer, &d, &wa);
+}
+
+static void disk_word_cb(lv_event_t *e) {
+    lv_obj_t *cell = lv_event_get_target_obj(e);
+    const int wi = (int)(intptr_t)lv_event_get_user_data(e);
+    if (wi < 0 || wi >= 24 || !cell) return;
+    disk_written ^= 1u << wi;
+    lv_obj_invalidate(cell);
+}
+
+static void build_backup_disk() {
+    lv_obj_t *scr = screen();
+    disk_build_layout();
+    if (!disk_sides) { to_warning_cb(nullptr); return; }
+    lv_obj_t *bar = topbar(scr, "Disk backup", to_warning_cb);
+    menu_dots_cb(bar, disk_menu_click_cb);
+
+    lv_obj_t *list = scroll_area(scr, BAR + 4);
+    lv_obj_set_style_pad_bottom(list, M - 4, 0);
+    lv_obj_t *c = card(list, CW, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_hor(c, 2, 0);
+    lv_obj_set_style_pad_ver(c, 4, 0);
+    lv_obj_set_style_pad_row(c, 3, 0);
+    lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
+    uint16_t idx[24];
+    const int nwords = seed_word_indexes(pending, idx);
+    for (int wi = 0; wi < nwords && wi < 24; wi++) {
+        if (disk_pad_zero) snprintf(disk_nums[wi], sizeof(disk_nums[wi]), "%02d", wi + 1);
+        else snprintf(disk_nums[wi], sizeof(disk_nums[wi]), "%d", wi + 1);
+        if (disk_compact) {
+            const char *w = seed_word(idx[wi]);
+            char ab[5];
+            int k = 0;
+            while (k < 4 && w[k]) { ab[k] = w[k]; k++; }
+            ab[k] = 0;
+            snprintf(disk_cells[wi], sizeof(disk_cells[wi]), "%s", ab);
+        } else {
+            snprintf(disk_cells[wi], sizeof(disk_cells[wi]), "%s", seed_word(idx[wi]));
+        }
+        snprintf(disk_labels[wi], sizeof(disk_labels[wi]), "%s %s", disk_nums[wi], disk_cells[wi]);
+    }
+    const int grid_w = CW - 6;   // card border + 2 px padding either side
+    constexpr int LINE_H = 23, COL_GAP = 4;   // mono_22 line height
+    const int cell_w = (grid_w - COL_GAP) / 2;
+    for (int row = 0; row < disk_rows_n; row++) {
+        if (!disk_row_count[row]) continue;
+        const int side_no = disk_row_side[row] ? disk_row_side[row] : 1;
+        const int row_no = disk_row_in_side[row] ? disk_row_in_side[row] : 1;
+        const int side_rows = disk_side_rows[side_no - 1] ? disk_side_rows[side_no - 1] : 1;
+        lv_obj_t *hdr = lv_obj_create(c);
+        lv_obj_remove_style_all(hdr);
+        lv_obj_remove_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(hdr, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(hdr, grid_w, LINE_H + 4);
+        const bool over = side_no > 2;
+        lv_obj_set_style_bg_color(hdr, over ? RED : SURFACE_2, 0);
+        lv_obj_set_style_bg_opa(hdr, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(hdr, 6, 0);
+        lv_obj_set_style_pad_hor(hdr, 6, 0);
+        lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        char cap[48], chars[16];
+        snprintf(cap, sizeof(cap), "Side %d/%d  \xC2\xB7  Row %d/%d", side_no, disk_sides, row_no, side_rows);
+        snprintf(chars, sizeof(chars), "%d/60", (int)strlen(disk_rows[row]));
+        text(hdr, cap, &inter_15, over ? lv_color_white() : TEXT, LV_TEXT_ALIGN_LEFT);
+        text(hdr, chars, &inter_15, over ? lv_color_white() : TEXT, LV_TEXT_ALIGN_RIGHT);
+        const int ntok = disk_row_count[row];
+        const int grid_rows = disk_compact ? (ntok + 1) / 2 : ntok;
+        lv_obj_t *grid = lv_obj_create(c);
+        lv_obj_remove_style_all(grid);
+        lv_obj_remove_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(grid, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(grid, grid_w, grid_rows * LINE_H);
+        for (int j = 0; j < ntok; j++) {
+            const int wi = disk_row_start[row] + j;
+            const int cx = disk_compact ? (j % 2) * (cell_w + COL_GAP) : 0;
+            const int cy = disk_compact ? (j / 2) * LINE_H : j * LINE_H;
+            const int cw = disk_compact ? cell_w : grid_w;
+            // One label per cell carries the text for accessibility/tests,
+            // while the custom draw paints the gray number, word and bubble.
+            // Keeping one object per word avoids LVGL heap exhaustion on 24 words.
+            lv_obj_t *cell = text(grid, disk_labels[wi], &mono_22, TEXT, LV_TEXT_ALIGN_LEFT);
+            lv_obj_set_style_text_opa(cell, LV_OPA_TRANSP, 0);
+            lv_label_set_long_mode(cell, LV_LABEL_LONG_CLIP);
+            lv_obj_set_pos(cell, cx, cy);
+            lv_obj_set_size(cell, cw, LINE_H);
+            lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_event_cb(cell, disk_cell_draw_cb, LV_EVENT_DRAW_MAIN, (void *)(intptr_t)wi);
+            lv_obj_add_event_cb(cell, disk_word_cb, LV_EVENT_CLICKED, (void *)(intptr_t)wi);
+        }
     }
     secure_zero(idx, sizeof(idx));
     place_bottom(btn_primary(scr, "Done", backup_exit_cb));
@@ -6877,7 +7423,7 @@ static bool seed_entry_screen(UiScreen s) {
 // New seed's warning, words and Seed ready, and the QR card for the loaded seed.
 static bool backup_screen(UiScreen s) {
     return s == UI_BACKUP_WARNING || s == UI_BACKUP_WORDS || s == UI_BACKUP_QR || s == UI_BACKUP_NUMBERS ||
-           s == UI_BACKUP_PUNCH_INTRO || s == UI_BACKUP_PUNCH ||
+           s == UI_BACKUP_DISK || s == UI_BACKUP_PUNCH_INTRO || s == UI_BACKUP_PUNCH ||
            s == UI_BACKUP_OPTIONS ||
            s == UI_BACKUP_BLOCK || s == UI_BACKUP_SCAN || s == UI_SEED_READY || s == UI_CHILD_READY ||
            s == UI_CHILD_EXPORT || s == UI_CHILD_QR;
@@ -7720,6 +8266,7 @@ void ui_goto(UiScreen s) {
         case UI_BACKUP_WORDS: build_backup_words(); break;
         case UI_BACKUP_OPTIONS: build_backup_options(); break;
         case UI_BACKUP_NUMBERS: build_backup_numbers(); break;
+        case UI_BACKUP_DISK: build_backup_disk(); break;
         case UI_BACKUP_PUNCH_INTRO: build_punch_intro(); break;
         case UI_BACKUP_PUNCH: build_punch(); break;
         case UI_SEED_READY: build_seed_ready(); break;

@@ -131,10 +131,21 @@ the three dots at the right of the bar open a menu, where Seed words 12 | 24 cha
 the words entered (back to 12 past word 12 goes to word 12 and keeps the
 words after it, so switching back to 24 brings them back). The keyboard
 only offers letters that lead to a word and, on the last word, only words
-with a valid checksum. The seed loads right away. Back shows
-the word entered on the screen before, to accept again or change, and going
-forward again shows the words already entered after it; Back from the first
-word asks before they are forgotten.
+with a valid checksum. When the words are complete, the checked list opens
+scrolled to the end with the seed's fingerprint beside an "Accept" button;
+nothing loads until Accept is tapped. Back shows the word entered on the
+screen before, to accept again or change, and going forward again shows the
+words already entered after it; Back from the first word asks before any
+filled slot is forgotten, including words kept past the current 12-word
+length. Tapping the title ("Word 1 of 12") opens the word list (also in the
+three-dot menu, so it reopens while turned on its side or after dismissing the
+checked list): every slot
+is shown, with `+` on the left (insert an empty word before it, shifting the
+words after it down) and `-` on the right (remove it, shifting the words after
+it up); tapping a word moves it to the editor. The list's checksum filter is
+recomputed whenever words are added or removed. The hint words are a
+horizontally scrollable chip strip just above the keyboard (on simulator and
+Nexus alike; a prefix with more than 32 matches keeps typing).
 
 For a metal backup of word numbers (stamped, or punched as dots in washers),
 Type by 123 in Enter words' menu turns the keyboard to digits: a word's number is its place in the BIP-39

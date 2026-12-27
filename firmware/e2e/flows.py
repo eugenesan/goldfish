@@ -12,13 +12,18 @@ def fingerprint_on_screen(dev):
 
 
 def type_words(dev, mnemonic):
-    """Enter words: type each word's letters until it is offered, then tap it."""
+    """Enter words: type each word's letters until it is offered, then tap it.
+    When the full checked list opens for confirmation, tap Accept."""
+    screen_w = dev.screenshot().size[0]
     for word in mnemonic.split():
         for letter in word:
-            if word in dev.texts():
+            if any(w.kind == "label" and w.text == word and w.on and w.x1 >= 0 and w.x2 <= screen_w
+                   for w in dev.widgets()):
                 break
             dev.key(letter)
         dev.tap(word)
+    if dev.screen == "ENTER_WORDS" and "Accept" in dev.texts():
+        dev.tap("Accept")
 
 
 def words_menu(dev):

@@ -168,8 +168,15 @@ static void place_bottom(lv_obj_t *o) { lv_obj_align(o, LV_ALIGN_BOTTOM_MID, 0, 
 // wallet this is or throws something away: what will happen, Cancel, and the
 // step's own word on the button. It sits on the top layer, so the screen under
 // it and its state stay as they are; any change of screen closes it.
-static lv_obj_t *ask_scrim, *menu_scrim;   // a question; Enter words' menu
+static lv_obj_t *ask_scrim, *menu_scrim, *word_list_scrim;   // a question; Enter words' menu; its word list
 static void (*ask_run)();
+static void word_list_close() {
+    if (word_list_scrim) {
+        lv_obj_add_flag(word_list_scrim, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_delete_async(word_list_scrim);
+    }
+    word_list_scrim = nullptr;
+}
 static void ask_close() {
     if (ask_scrim) {
         lv_obj_add_flag(ask_scrim, LV_OBJ_FLAG_HIDDEN);   // gone from the next draw, before a step that holds the screen
@@ -182,6 +189,7 @@ static void ask_close() {
         lv_obj_delete_async(menu_scrim);
     }
     menu_scrim = nullptr;
+    word_list_close();
 }
 void ui_confirm(bool yes) {
     void (*run)() = ask_run;
@@ -2377,8 +2385,9 @@ static char entropy_in[257];             // dice '1'..'6' or coins '1'/'0' so fa
 static int entropy_n;
 static bool entropy_dice;
 static uint16_t word_idx[24];
-static int word_n;
-static int word_have;                    // words entered so far, of which word_n are behind the screen shown
+#define WORD_EMPTY 0xffffu
+static int word_n;                       // slot the editor shows
+static int word_len;                     // slots in the word list (12/24, changed by + / -)
 static char word_prefix[9];
 static uint8_t last_ok[256];             // bitmap: valid last words for word_idx
 static SeedEntropy pending;              // len 0: none
@@ -2404,7 +2413,14 @@ static char child_num[11] = "0";         // child number; reset when a length is
 // Seed material shown on screen. lv_label_set_text would copy it into the LVGL
 // heap, which is freed without wiping; these labels point at static buffers
 // (lv_label_set_text_static) that new_seed_wipe() zeroes.
-static char txt_words[24][12], txt_field[16], txt_sugg[2][12], txt_tail[64];
+// The listings of words (Enter words' suggestions): a horizontally scrollable
+// chip strip (as Kern's keyboard), showing up to 32 matches at once and
+// keeping typing when a prefix has more candidates than that.
+#define WORD_SUGG 32
+static char txt_words[24][12], txt_field[16], txt_sugg[WORD_SUGG][12], txt_tail[64];
+// Word editor dropdown rows (word or "empty", with its place); wiped with the seed.
+static char word_list_text[24][24];
+static char word_confirm_fp[10];          // spaced fingerprint beside Accept
 
 // ---------------------------------------------------------------- written page
 // Written words on Scan seed: one still of the written backup (platform_camera_still), its
@@ -2506,7 +2522,11 @@ static void new_seed_wipe() {
     secure_zero(txt_field, sizeof(txt_field));
     secure_zero(txt_sugg, sizeof(txt_sugg));
     secure_zero(txt_tail, sizeof(txt_tail));
-    entropy_n = word_n = word_have = qr_n = block_i = 0;
+    secure_zero(word_list_text, sizeof(word_list_text));
+    secure_zero(word_confirm_fp, sizeof(word_confirm_fp));
+    for (int i = 0; i < 24; i++) word_idx[i] = WORD_EMPTY;
+    entropy_n = word_n = qr_n = block_i = 0;
+    word_len = new_words;
     backup_existing = backup_menu = drawing = final_flips = child_seed = child_out = child_compact = false;
     backup_kind = 0;
     punch_step = punch_i = 0;
@@ -2518,6 +2538,7 @@ static void new_seed_wipe() {
 void ui_seed_entry(UiScreen method, int words, bool draw) {
     new_seed_wipe();
     new_words = words == 24 ? 24 : 12;
+    word_len = new_words;
     drawing = draw;
     ui_goto(method);
 }
@@ -2657,6 +2678,7 @@ void ui_entropy_accept() {
                              : seed_from_coins(entropy_in, entropy_n, new_words, &pending);
     secure_zero(entropy_in, sizeof(entropy_in));
     secure_zero(word_idx, sizeof(word_idx));
+    for (int i = 0; i < 24; i++) word_idx[i] = WORD_EMPTY;
     entropy_n = word_n = 0;
     final_flips = false;
     ui_goto(ok ? UI_BACKUP_WARNING : UI_NEW_SEED);
@@ -2799,8 +2821,8 @@ static void build_entropy(bool dice) {
 }
 
 // ---------------------------------------------------------------- enter words
-static lv_obj_t *word_field, *word_kb, *word_sugg[2];
-static int sugg_idx[2];
+static lv_obj_t *word_field, *word_kb, *word_sugg_row;
+static int sugg_idx[WORD_SUGG];
 static const char *kb_map[] = {"q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "\n",
                                "a", "s", "d", "f", "g", "h", "j", "k", "l", "\n",
                                "z", "x", "c", "v", "b", "n", "m", "Del", ""};
@@ -2810,8 +2832,35 @@ static const char *kb_map[] = {"q", "w", "e", "r", "t", "y", "u", "i", "o", "p",
 static const char *num_map[] = {"1", "2", "3", "4", "\n", "5", "6", "7", "8", "\n", "9", "0", "Del", ""};
 static bool word_numbers;   // the keyboard has digits: the field holds a word's number
 
-static bool word_is_last() { return !drawing && word_n == new_words - 1; }
+static bool word_filled_slot(int i) { return i >= 0 && i < 24 && word_idx[i] != WORD_EMPTY && word_idx[i] < 2048; }
+static bool word_any_filled() {
+    for (int i = 0; i < 24; i++)
+        if (word_filled_slot(i)) return true;
+    return false;
+}
+static bool word_prior_filled() {
+    for (int i = 0; i + 1 < word_len; i++)
+        if (!word_filled_slot(i)) return false;
+    return true;
+}
+static bool word_all_filled() {
+    for (int i = 0; i < word_len; i++)
+        if (!word_filled_slot(i)) return false;
+    return true;
+}
+static bool word_valid_len() { return word_len == 12 || word_len == 24; }
+static bool word_seed_ready() {
+    if (!word_valid_len() || !word_all_filled()) return false;
+    SeedEntropy e;
+    bool ok = seed_from_words(word_idx, word_len, &e);
+    seedqr_wipe(&e);
+    return ok;
+}
+static bool word_is_last() {
+    return edit_slot < 0 && !drawing && word_valid_len() && word_n == word_len - 1 && word_prior_filled();
+}
 static bool word_allowed(int i) { return !word_is_last() || ((last_ok[i >> 3] >> (i & 7)) & 1); }
+static void sugg_cb(lv_event_t *e);
 
 // Words the user may pick with this prefix: count, and the first `max` of them.
 static int word_matches(const char *prefix, int *out, int max) {
@@ -2841,16 +2890,33 @@ static void words_refresh() {
         int v = atoi(word_prefix);
         if (strlen(word_prefix) == 4 && v >= 1 && v <= 2048 && word_allowed(v - 1)) sugg_idx[n++] = v - 1;
     } else if (word_prefix[0]) {
-        n = word_matches(word_prefix, sugg_idx, 2);
+        n = word_matches(word_prefix, sugg_idx, WORD_SUGG);
+        if (n > WORD_SUGG) n = 0;   // too many to scroll (1-2 letters): keep typing
     }
-    for (int i = 0; i < 2; i++) {
-        if (i < n) {
-            lv_obj_remove_flag(word_sugg[i], LV_OBJ_FLAG_HIDDEN);
+    while (lv_obj_get_child_count(word_sugg_row) > 0)
+        lv_obj_delete(lv_obj_get_child(word_sugg_row, 0));
+    if (n > 0) {
+        lv_obj_remove_flag(word_sugg_row, LV_OBJ_FLAG_HIDDEN);
+        const int chip_h = landscape ? 38 : 40;   // same as the row; not measured before layout
+        for (int i = 0; i < n; i++) {
             snprintf(txt_sugg[i], sizeof(txt_sugg[i]), "%s", seed_word(sugg_idx[i]));
-            lv_label_set_text_static(lv_obj_get_child(word_sugg[i], 0), txt_sugg[i]);
-        } else {
-            lv_obj_add_flag(word_sugg[i], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_t *s = lv_button_create(word_sugg_row);
+            lv_obj_remove_style_all(s);
+            lv_obj_set_size(s, LV_SIZE_CONTENT, chip_h);
+            lv_obj_set_style_pad_hor(s, 10, 0);
+            lv_obj_set_style_radius(s, 12, 0);
+            lv_obj_set_style_bg_color(s, ACCENT_DIM, 0);
+            lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
+            lv_obj_set_style_bg_color(s, ACCENT, LV_STATE_PRESSED);
+            lv_obj_add_event_cb(s, sugg_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+            lv_obj_t *l = text(s, "", &inter_17_semi, ACCENT);
+            lv_label_set_text_static(l, txt_sugg[i]);
+            lv_obj_center(l);
         }
+        lv_obj_update_layout(word_sugg_row);
+        lv_obj_scroll_to_x(word_sugg_row, 0, LV_ANIM_OFF);
+    } else {
+        lv_obj_add_flag(word_sugg_row, LV_OBJ_FLAG_HIDDEN);
     }
     // Only letters (or digits) that still lead to a word (on the last word: one with a valid checksum).
     size_t l = strlen(word_prefix);
@@ -2870,22 +2936,25 @@ static void words_refresh() {
 
 static bool load_words();
 static bool page_set_word(int idx);
+static void word_list_open();
 
 // The word entered on the screen about to show, if there was one (Back, and
 // forward again over words already entered): in the field, to accept as it is
 // or change. Without it Back showed an empty field, and one lost one's place.
 static void word_recall() {
     word_prefix[0] = 0;
-    if (word_n < word_have && word_allowed(word_idx[word_n])) {
-        if (word_numbers) snprintf(word_prefix, sizeof(word_prefix), "%04d", word_idx[word_n] + 1);
-        else snprintf(word_prefix, sizeof(word_prefix), "%s", seed_word(word_idx[word_n]));
+    if (word_n >= 0 && word_n < word_len && word_filled_slot(word_n)) {
+        uint16_t idx = word_idx[word_n];
+        if (word_numbers) snprintf(word_prefix, sizeof(word_prefix), "%04d", idx + 1);
+        else snprintf(word_prefix, sizeof(word_prefix), "%s", seed_word(idx));
     }
 }
 
 static void last_ok_fill() {
     memset(last_ok, 0, sizeof(last_ok));
+    if (!word_valid_len() || !word_prior_filled()) return;
     uint16_t last[128];
-    int n = seed_valid_last_words(word_idx, new_words, last);
+    int n = seed_valid_last_words(word_idx, word_len, last);
     for (int i = 0; i < n; i++) last_ok[last[i] >> 3] |= 1 << (last[i] & 7);
     secure_zero(last, sizeof(last));
 }
@@ -2895,11 +2964,13 @@ static void last_ok_fill() {
 // Back to 12 from word 13 or later goes to word 12, and the words after it
 // stay too, so a tap by mistake is undone by tapping 24 (load_words takes
 // the first 12 and wipes the rest).
-static void words_length_cb(lv_event_t *) {
-    new_words = new_words == 12 ? 24 : 12;
-    const bool moved = word_n > new_words - 1;
-    if (moved) word_n = new_words - 1;
-    if (word_is_last()) last_ok_fill();
+static void words_length_cb(int target) {
+    target = target == 24 ? 24 : 12;
+    new_words = target;
+    word_len = target;
+    const bool moved = word_n > word_len - 1;
+    if (moved) word_n = word_len - 1;
+    last_ok_fill();
     // Letters typed stay if this is still the same word and they still lead to
     // one (the last word takes only those that fit the checksum).
     if (moved || !word_prefix[0] || !word_matches(word_prefix, nullptr, 0)) word_recall();
@@ -2908,20 +2979,21 @@ static void words_length_cb(lv_event_t *) {
 
 static bool word_accept(int idx) {
     if (edit_slot >= 0) return page_set_word(idx);   // the keyboard was opened from the list
-    if (idx < 0 || !word_allowed(idx)) return false;
-    word_idx[word_n++] = uint16_t(idx);
-    if (word_n > word_have) word_have = word_n;
+    if (idx < 0 || word_n < 0 || word_n >= word_len || !word_allowed(idx)) return false;
+    word_idx[word_n] = uint16_t(idx);
     word_prefix[0] = 0;
-    if (drawing && word_n == new_words - 1) {   // the last word comes from coin flips
+    word_n++;
+    if (drawing && word_n == word_len - 1) {   // the last word comes from coin flips
         final_flips = true;
         entropy_n = 0;
         ui_goto(UI_ENTROPY_COINS);
         return true;
     }
-    if (word_n == new_words) return load_words();
-    if (word_is_last()) last_ok_fill();
+    if (word_n >= word_len) word_n = word_len > 0 ? word_len - 1 : 0;
     word_recall();
+    if (word_is_last()) last_ok_fill();
     ui_goto(UI_ENTER_WORDS);
+    if (word_seed_ready()) word_list_open();   // show the checked list (scrolled to Accept)
     return true;
 }
 
@@ -2930,7 +3002,9 @@ static bool load_words() {
     SeedEntropy e;
     bool ok = seed_from_words(word_idx, word_n, &e);
     secure_zero(word_idx, sizeof(word_idx));
-    word_n = word_have = 0;
+    for (int i = 0; i < 24; i++) word_idx[i] = WORD_EMPTY;
+    word_n = 0;
+    word_len = new_words;
     if (ok) loading_show();
     ok = ok && wallet_load(e);
     seedqr_wipe(&e);
@@ -2942,6 +3016,13 @@ bool ui_enter_word(const char *w) {
     int first;
     if (ui_current() != UI_ENTER_WORDS || !seed_words_with_prefix(w, &first) || strcmp(seed_word(first), w)) return false;
     return word_accept(first);
+}
+
+bool ui_words_accept() {
+    if (ui_current() != UI_ENTER_WORDS || !word_seed_ready()) return false;
+    word_list_close();
+    word_n = word_len;
+    return load_words();
 }
 
 static void sugg_cb(lv_event_t *e) { word_accept(sugg_idx[(intptr_t)lv_event_get_user_data(e)]); }
@@ -2975,11 +3056,12 @@ static void words_leave() {
 static void words_back_cb(lv_event_t *) {
     if (edit_slot >= 0) { edit_slot = -1; word_prefix[0] = 0; ui_goto(UI_PAGE_REVIEW); return; }   // back to the list
     if (!word_n) {
-        if (word_have) ask("Discard these words?", "The words entered so far are forgotten.", "Discard", words_leave, true);
+        if (word_any_filled()) ask("Discard these words?", "The words entered so far are forgotten.", "Discard", words_leave, true);
         else words_leave();
         return;
     }
     word_n--;
+    last_ok_fill();
     word_recall();
     ui_goto(UI_ENTER_WORDS);
 }
@@ -2994,7 +3076,10 @@ static void words_menu_cb(lv_event_t *e) {
     ask_close();
     if (what == 0) ui_turn();
     else if (what == 1 || what == 2) ui_words_numbers(what == 2);
-    else if (new_words != what) new_seed ? new_length_cb(nullptr) : words_length_cb(nullptr);
+    else if (what == 12 || what == 24) {
+        if (new_seed) { if (new_words != what) new_length_cb(nullptr); }
+        else if (new_words != what || word_len != what) words_length_cb((int)what);
+    }
 }
 void ui_words_menu() {
     const bool new_seed = ui_current() == UI_NEW_SEED, words = ui_current() == UI_ENTER_WORDS;
@@ -3028,6 +3113,18 @@ void ui_words_menu() {
         lv_obj_align(text(turn, "Turn screen", &inter_15, TEXT), LV_ALIGN_LEFT_MID, 6, 0);
     }
 #endif
+    // The word-slot list, also reachable while the screen is turned (where
+    // the title is not a drop-down) and after dismissing the checked list.
+    if (words && !drawing && edit_slot < 0) {
+        lv_obj_t *wl = lv_button_create(c);
+        lv_obj_remove_style_all(wl);
+        lv_obj_set_size(wl, IN, ROW);
+        lv_obj_set_style_radius(wl, 10, 0);
+        lv_obj_set_style_bg_color(wl, SURFACE_2, LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(wl, LV_OPA_COVER, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(wl, [](lv_event_t *) { word_list_open(); }, LV_EVENT_CLICKED, nullptr);
+        lv_obj_align(text(wl, "Word list", &inter_15, TEXT), LV_ALIGN_LEFT_MID, 6, 0);
+    }
     // A row with two choices, the one in use highlighted.
     auto pair = [&](const char *label, const char *a, const char *b, intptr_t va, intptr_t vb, bool second) {
         lv_obj_t *row = lv_obj_create(c);
@@ -3061,16 +3158,195 @@ void ui_words_menu() {
     if (words) pair("Type by", "abc", "123", 1, 2, word_numbers);
 }
 
+// The word editor's title opens a dropdown of every word slot (Enter words,
+// upright, not while drawing the last word or fixing one word of a page).
+// The list keeps the selected 12 or 24 slots: - removes a word, shifts the
+// following words up and leaves an empty slot at the end; + inserts an empty
+// word before its row and shifts the following words down, discarding the
+// trailing empty slot (so + is disabled/greyed while the last word is filled).
+// Tapping a word's label moves it to the keyboard's field.
+static bool word_list_editable() {
+    return ui_current() == UI_ENTER_WORDS && edit_slot < 0 && !drawing;
+}
+static void word_list_refresh() {
+    // Free the old list now: with 24 rows, leaving it for async deletion while
+    // building the replacement exceeded the simulator's small LVGL heap.
+    if (word_list_scrim) {
+        lv_obj_delete(word_list_scrim);
+        word_list_scrim = nullptr;
+    }
+    ui_goto(UI_ENTER_WORDS);
+    word_list_open();
+}
+static void word_list_accept_cb(lv_event_t *) {
+    if (!word_list_editable() || !word_seed_ready()) return;
+    ui_words_accept();
+}
+static bool word_list_can_insert() {
+    return word_valid_len() && !word_filled_slot(word_len - 1);
+}
+static void word_list_plus_cb(lv_event_t *e) {
+    const int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (!word_list_editable() || !word_list_can_insert() || i < 0 || i >= word_len) return;
+    for (int j = word_len - 1; j > i; j--) word_idx[j] = word_idx[j - 1];
+    word_idx[i] = WORD_EMPTY;
+    if (i <= word_n) word_n++;
+    if (word_n >= word_len) word_n = word_len - 1;
+    word_prefix[0] = 0;
+    last_ok_fill();
+    word_recall();
+    word_list_refresh();
+}
+static void word_list_minus_cb(lv_event_t *e) {
+    const int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (!word_list_editable() || !word_valid_len() || i < 0 || i >= word_len) return;
+    for (int j = i; j + 1 < word_len; j++) word_idx[j] = word_idx[j + 1];
+    word_idx[word_len - 1] = WORD_EMPTY;
+    if (word_n > i) word_n--;
+    if (word_n >= word_len) word_n = word_len - 1;
+    word_prefix[0] = 0;
+    last_ok_fill();
+    word_recall();
+    word_list_refresh();
+}
+static void word_list_select_cb(lv_event_t *e) {
+    const int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (!word_list_editable() || i < 0 || i >= word_len) return;
+    word_list_close();
+    word_n = i;
+    word_prefix[0] = 0;
+    last_ok_fill();
+    word_recall();
+    ui_goto(UI_ENTER_WORDS);
+}
+static void word_list_open() {
+    if (!word_list_editable()) return;
+    ask_close();
+    word_list_scrim = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(word_list_scrim);
+    lv_obj_set_size(word_list_scrim, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(word_list_scrim, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(word_list_scrim, LV_OPA_30, 0);
+    lv_obj_add_flag(word_list_scrim, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(word_list_scrim, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(word_list_scrim, [](lv_event_t *) { word_list_close(); }, LV_EVENT_CLICKED, nullptr);
+
+    constexpr int ROW_H = 40, SIDE_W = 30, PAD = 4, ACCEPT_H = 44, GAP = 6;
+    int max_rows = (scr_h() - BAR - 12) / ROW_H;
+    if (max_rows > 8) max_rows = 8;
+    if (max_rows < 3) max_rows = 3;
+    const int visible = word_len < max_rows ? word_len : max_rows;
+    const int cw = W - 12, ch = visible * ROW_H + 2 * PAD + 2;
+    lv_obj_t *c = card(word_list_scrim, cw, ch);
+    lv_obj_set_style_pad_all(c, PAD, 0);
+    lv_obj_add_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(c, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(c, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, BAR - 2);
+
+    const int inner = cw - 2 * PAD - 2;   // card border and padding
+    const int word_w = inner - 2 * SIDE_W - 4;
+    const bool can_insert = word_list_can_insert();
+    for (int i = 0; i < word_len; i++) {
+        const int y = i * ROW_H;
+        const bool filled = word_filled_slot(i);
+        if (filled) snprintf(word_list_text[i], sizeof(word_list_text[i]), "%d  %s", i + 1, seed_word(word_idx[i]));
+        else snprintf(word_list_text[i], sizeof(word_list_text[i]), "%d  empty", i + 1);
+        auto side = [&](const char *s, int x, bool on, lv_event_cb_t cb) {
+            lv_obj_t *b = text(c, s, &inter_17_semi, on ? TEXT : TEXT_3);
+            lv_obj_set_size(b, SIDE_W, ROW_H);
+            lv_obj_set_pos(b, x, y);
+            lv_obj_set_style_text_align(b, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_style_pad_top(b, 9, 0);
+            if (on) {
+                lv_obj_set_ext_click_area(b, 4);
+                lv_obj_set_style_radius(b, 8, 0);
+                lv_obj_set_style_bg_color(b, ACCENT_DIM, LV_STATE_PRESSED);
+                lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_STATE_PRESSED);
+                lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+                lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+            }
+            return b;
+        };
+        side("+", 0, can_insert, word_list_plus_cb);
+        side("-", inner - SIDE_W, word_valid_len(), word_list_minus_cb);
+        lv_obj_t *w = text(c, "", &mono_16, filled ? (i == word_n ? ACCENT : TEXT) : TEXT_3, LV_TEXT_ALIGN_LEFT);
+        lv_label_set_text_static(w, word_list_text[i]);
+        lv_label_set_long_mode(w, LV_LABEL_LONG_DOT);
+        lv_obj_set_size(w, word_w, ROW_H);
+        lv_obj_set_pos(w, SIDE_W + 2, y);
+        lv_obj_set_style_pad_left(w, 4, 0);
+        lv_obj_set_style_pad_top(w, 11, 0);
+        lv_obj_set_style_radius(w, 8, 0);
+        if (i == word_n) {
+            lv_obj_set_style_bg_color(w, ACCENT_DIM, 0);
+            lv_obj_set_style_bg_opa(w, LV_OPA_COVER, 0);
+        }
+        lv_obj_set_style_bg_color(w, SURFACE_2, LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(w, LV_OPA_COVER, LV_STATE_PRESSED);
+        lv_obj_add_flag(w, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(w, word_list_select_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    }
+    const bool ready = word_seed_ready();
+    if (ready) {
+        word_confirm_fp[0] = 0;
+        SeedEntropy fe;
+        if (seed_from_words(word_idx, word_len, &fe)) {
+            char hex[9];
+            if (seed_fingerprint_hex(fe, hex))
+                snprintf(word_confirm_fp, sizeof(word_confirm_fp), "%.4s %.4s", hex, hex + 4);
+            seedqr_wipe(&fe);
+        }
+        lv_obj_t *row = lv_obj_create(c);
+        lv_obj_remove_style_all(row);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(row, inner, ACCEPT_H);
+        lv_obj_set_pos(row, 0, word_len * ROW_H + GAP);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(row, 4, 0);
+        fingerprint_pill(row, word_confirm_fp);
+        lv_obj_t *acc = btn_primary(row, "Accept", word_list_accept_cb);
+        lv_obj_set_size(acc, 80, ACCEPT_H);
+    }
+    lv_obj_update_layout(c);
+    int scroll_y = 0;
+    if (ready) {
+        scroll_y = word_len * ROW_H + GAP + ACCEPT_H - visible * ROW_H + 2;
+    } else if (word_n >= visible) {
+        scroll_y = (word_n - visible + 1) * ROW_H;
+    }
+    if (scroll_y > 0) lv_obj_scroll_to_y(c, scroll_y, LV_ANIM_OFF);
+}
+
 static void build_enter_words() {
     lv_obj_t *scr = screen();
     char title[24];
     snprintf(title, sizeof(title), "Word %d of %d", (edit_slot >= 0 ? edit_slot : word_n) + 1,
-             drawing ? new_words - 1 : new_words);
+             drawing ? new_words - 1 : edit_slot >= 0 ? new_words : word_len);
     // Turned: the field is in the bar, with which word this is ("3 of 12") at
     // its right in place of the title; under it one row with the two
     // suggestions and, at its right, what upright goes around them.
     constexpr int FIELD_X = 50, ROW_Y = BAR + 2, ROW_H = 38, COUNT_W = 58;
-    lv_obj_t *bar = topbar(scr, landscape ? "" : title, words_back_cb);
+    const bool list_title = !landscape && edit_slot < 0 && !drawing;
+    lv_obj_t *bar = topbar(scr, landscape || list_title ? "" : title, words_back_cb);
+    if (list_title) {
+        lv_obj_t *tb = lv_button_create(bar);
+        lv_obj_remove_style_all(tb);
+        lv_obj_set_size(tb, LV_SIZE_CONTENT, 44);
+        lv_obj_set_flex_flow(tb, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(tb, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_hor(tb, 10, 0);
+        lv_obj_set_style_pad_column(tb, 4, 0);
+        lv_obj_set_style_radius(tb, 10, 0);
+        lv_obj_set_style_bg_color(tb, SURFACE_2, LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(tb, LV_OPA_COVER, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(tb, [](lv_event_t *) { word_list_open(); }, LV_EVENT_CLICKED, nullptr);
+        text(tb, title, &inter_17_semi, TEXT);
+        text(tb, LV_SYMBOL_DOWN, &lv_font_montserrat_14, TEXT_3);
+        lv_obj_align(tb, LV_ALIGN_CENTER, 0, 2);
+    }
     lv_obj_set_width(bar, scr_w());
     menu_dots(bar);
     if (landscape) lv_obj_align(text(bar, title + 5, &inter_13, TEXT_3), LV_ALIGN_RIGHT_MID, -2 - TURN_W - 4, 2);   // past "Word "
@@ -3082,29 +3358,21 @@ static void build_enter_words() {
     if (landscape) lv_obj_remove_flag(f, LV_OBJ_FLAG_CLICKABLE);
     word_field = text(f, "", &mono_22, TEXT, LV_TEXT_ALIGN_LEFT);
     lv_obj_align(word_field, LV_ALIGN_LEFT_MID, 0, 0);
-    if (landscape) {
-        if (word_is_last()) {
-            lv_obj_t *l = text(scr, "fits the checksum", &inter_13, TEXT_3, LV_TEXT_ALIGN_RIGHT);
-            lv_obj_set_width(l, 76);   // two lines
-            lv_obj_align(l, LV_ALIGN_TOP_RIGHT, -M, ROW_Y + 3);
-        }
-    } else if (word_is_last()) {
-        lv_obj_align(text(f, "fits the checksum", &inter_13, TEXT_3), LV_ALIGN_RIGHT_MID, 0, 0);
-    }
 
-    for (int i = 0; i < 2; i++) {
-        lv_obj_t *s = lv_button_create(scr);
-        lv_obj_remove_style_all(s);
-        lv_obj_set_size(s, (CW - 8) / 2, landscape ? ROW_H : 40);
-        lv_obj_set_pos(s, M + i * ((CW - 8) / 2 + 8), landscape ? ROW_Y : BAR + 50);
-        lv_obj_set_style_radius(s, 12, 0);
-        lv_obj_set_style_bg_color(s, ACCENT_DIM, 0);
-        lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(s, ACCENT, LV_STATE_PRESSED);
-        lv_obj_add_event_cb(s, sugg_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-        lv_obj_center(text(s, "", &inter_17_semi, ACCENT));
-        word_sugg[i] = s;
-    }
+    // A horizontally scrollable hint chip strip just above the keyboard.
+    const int sugg_y = landscape ? ROW_Y : H - (3 * 44 + 8) - 48;
+    word_sugg_row = lv_obj_create(scr);
+    lv_obj_remove_style_all(word_sugg_row);
+    lv_obj_set_pos(word_sugg_row, M, sugg_y);
+    lv_obj_set_size(word_sugg_row, scr_w() - 2 * M, landscape ? ROW_H : 40);
+    lv_obj_set_flex_flow(word_sugg_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_all(word_sugg_row, 0, 0);
+    lv_obj_set_style_pad_column(word_sugg_row, 6, 0);
+    lv_obj_set_scroll_dir(word_sugg_row, LV_DIR_HOR);
+    lv_obj_set_scrollbar_mode(word_sugg_row, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_flag(word_sugg_row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(word_sugg_row, LV_OBJ_FLAG_SCROLL_ELASTIC);
+    lv_obj_add_flag(word_sugg_row, LV_OBJ_FLAG_HIDDEN);
 
     word_kb = lv_buttonmatrix_create(scr);
     lv_buttonmatrix_set_map(word_kb, word_numbers ? num_map : kb_map);
@@ -3395,8 +3663,10 @@ static void page_make_slots() {
         slots[nslots++] = {int16_t(c.ok ? c.word : -1), int16_t(c.piece), false, int16_t(c.ok ? -1 : c.word)};
     }
     secure_zero(word_idx, sizeof(word_idx));
+    for (int i = 0; i < 24; i++) word_idx[i] = WORD_EMPTY;
     secure_zero(cands, sizeof(cands));
     word_n = 0;
+    word_len = new_words;
 }
 
 static void page_fail(const char *msg, const char *sub) {
@@ -3607,7 +3877,9 @@ void ui_page_remove() {
 bool ui_page_confirm() {
     if (ui_current() != UI_PAGE_REVIEW || !page_checksum_ok()) return false;
     for (int i = 0; i < nslots; i++) word_idx[i] = uint16_t(slots[i].word);
+    for (int i = nslots; i < 24; i++) word_idx[i] = WORD_EMPTY;
     word_n = nslots;
+    word_len = nslots;
     page_flow_wipe();
     return load_words();
 }

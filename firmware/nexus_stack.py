@@ -1,11 +1,12 @@
-# goldfish-nexus: compile the project-root C components (NFC + SeedKeeper)
-# into the host simulator and host test builds.  The board env is untouched.
+# goldfish-nexus: compile the project-root shared C components into the
+# firmware builds.  The RP2350 board env builds only the shared crypto facade;
+# the host simulator and host test builds also compile NFC + SeedKeeper.
 #
 # Sources live in ../../../components (project root), not in firmware/src, so
-# they are added with BuildSources and kept out of the source tree.  The
-# simulator links the virtual card backend by default; GOLDFISH_NEXUS_PCSC=1
-# in the environment (or scripts/build-sim.sh --pcsc) also links the PC/SC
-# host backend and selects it at run time with GOLDFISH_NFC_PCSC=1.
+# they are added as objects and kept out of the source tree.  The simulator
+# links the virtual card backend by default; GOLDFISH_NEXUS_PCSC=1 in the
+# environment (or scripts/build-sim.sh --pcsc) also links the PC/SC host
+# backend and selects it at run time with GOLDFISH_NFC_PCSC=1.
 import os
 
 from SCons.Script import Import
@@ -13,7 +14,7 @@ from SCons.Script import Import
 Import("env")  # noqa: F821
 
 env_name = env.subst("$PIOENV")  # noqa: F821
-if env_name not in ("sim", "test"):
+if env_name not in ("sim", "test", "rp2350_touch_lcd_2"):
     Return()  # noqa: F821
 
 project_dir = env.subst("$PROJECT_DIR")  # noqa: F821
@@ -24,16 +25,16 @@ build_dir = env.subst("$BUILD_DIR")
 wally_dir = os.environ.get("GOLDFISH_NEXUS_LIBWALLY_DIR")
 if not wally_dir:
     wally_dir = os.path.join(env.subst("$PROJECT_LIBDEPS_DIR"), env_name, "libwally-core")  # noqa: F821
-mbedtls_root = os.environ.get("GOLDFISH_NEXUS_MBEDTLS_HOST")
-if not mbedtls_root:
-    mbedtls_root = os.path.join(os.path.dirname(build_dir), "..", "deps", "mbedtls-host")
+
+crypto_dir = os.path.join(components, "crypto")
+crypto_srcs = [
+    os.path.join(crypto_dir, "crypto_utils.c"),
+    os.path.join(crypto_dir, "sha1.c"),
+]
 
 env.Append(CPPPATH=[  # noqa: F821
+    crypto_dir,
     os.path.join(project_dir, "lib", "wally", "config"),
-    os.path.join(components, "seedkeeper"),
-    os.path.join(components, "nfc"),
-    os.path.join(components, "goldfish"),
-    os.path.join(mbedtls_root, "include"),
     os.path.join(wally_dir, "include"),
     wally_dir,
     os.path.join(wally_dir, "src"),
@@ -41,10 +42,29 @@ env.Append(CPPPATH=[  # noqa: F821
     os.path.join(wally_dir, "src", "secp256k1", "include"),
 ])
 
+if env_name == "rp2350_touch_lcd_2":
+    variant = os.path.join(build_dir, "goldfish_crypto")
+    objs = []
+    for src in crypto_srcs:
+        objs.append(env.Object(  # noqa: F821
+            target=os.path.join(variant, os.path.splitext(os.path.basename(src))[0]),
+            source=src,
+        ))
+    lib = env.StaticLibrary(os.path.join(variant, "goldfish_crypto"), objs)  # noqa: F821
+    if not isinstance(lib, (list, tuple)):
+        lib = [lib]
+    env.Append(LIBS=lib)  # noqa: F821
+    Return()  # noqa: F821
+
+env.Append(CPPPATH=[  # noqa: F821
+    os.path.join(components, "seedkeeper"),
+    os.path.join(components, "nfc"),
+    os.path.join(components, "goldfish"),
+])
+
 env.Append(CPPDEFINES=[  # noqa: F821
     "SEEDKEEPER_SECURE_CHANNEL=1",
     "KERN_NFC_BACKEND_MOCK=1",
-    "GOLDFISH_USE_PSA=1",
 ])
 
 use_pcsc = os.environ.get("GOLDFISH_NEXUS_PCSC", "0") == "1"
@@ -57,7 +77,7 @@ if use_pcsc:
 else:
     pcsc_src = []
 
-srcs = [
+srcs = crypto_srcs + [
     os.path.join(components, "seedkeeper", "seedkeeper.c"),
     os.path.join(components, "seedkeeper", "seedkeeper_ecdh.c"),
     os.path.join(components, "nfc", "nfc.c"),
@@ -77,11 +97,6 @@ for src in srcs:
     objs.append(out)
 lib = env.StaticLibrary(os.path.join(variant, "nexus_stack"), objs)  # noqa: F821
 
-# Host mbedTLS 3.6.7 (pinned by scripts/build-deps.sh): SeedKeeper's
-# secure channel and the unified-sighash PSA-style streaming hash.
 if not isinstance(lib, (list, tuple)):
     lib = [lib]
-env.Append(  # noqa: F821
-    LIBPATH=[os.path.join(mbedtls_root, "lib")],
-    LIBS=lib + ["mbedcrypto"],
-)
+env.Append(LIBS=lib)  # noqa: F821

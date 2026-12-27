@@ -6,7 +6,7 @@
 
 #include "crypto_utils.h"
 
-/* Streaming SHA-256 (PSA, via crypto_utils) with a sticky error flag:
+/* Streaming SHA-256 (crypto_utils) with a sticky error flag:
  * the put_* helpers below stay void, and a failed update makes every
  * subsequent finish report failure, which callers turn into -1. */
 typedef struct {

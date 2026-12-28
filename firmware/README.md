@@ -66,7 +66,10 @@ The seed lives in RAM only: Forget seed or unplugging removes it.
    screen is open, and reopening starts at Receive #0. When a multisig wallet
    is loaded its addresses are shown (descriptor network); otherwise this
    seed's single-key BIP-84 addresses follow the Network setting, with an
-   amber TESTNET caption on testnet.
+   amber TESTNET caption on testnet. If a multisig descriptor is held for
+   another passphrase, the screen shows the single-key fallback with
+   "Single-key address: multisig not in use". If an address cannot be
+   derived, the screen shows "Couldn't derive this address" with no QR.
 6. Verify address: tap Scan QR and show it a receive
    address (plain or `bitcoin:` URI) from your wallet app; the device checks the first 500 receive and 100 change
    addresses of this seed and says which one it is, or that it isn't yours;

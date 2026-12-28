@@ -1728,13 +1728,15 @@ static void addr_qr_full_close() {
 static void build_addresses() {
     lv_obj_t *scr = screen();
     const MsInfo *ms = multisig_info();
+    const bool held_ms = !ms && multisig_other_key();
     const bool testnet = ms ? ms->testnet : wallet_testnet();
     const int chain = addr_chain == 1 ? 1 : 0;
     const uint32_t idx = addr_index[chain];
     char addr[96] = "";
-    if (ms) multisig_address(chain, idx, addr, sizeof(addr));
-    else address_at(testnet, chain, (int)idx, addr, sizeof(addr));
-    snprintf(addr_qr_text, sizeof(addr_qr_text), "%s", addr);
+    const bool ok = ms ? multisig_address(chain, idx, addr, sizeof(addr)) > 0
+                       : address_at(testnet, chain, (int)idx, addr, sizeof(addr)) > 0;
+    if (ok) snprintf(addr_qr_text, sizeof(addr_qr_text), "%s", addr);
+    else addr_qr_text[0] = 0;
 
     char title[24];
     snprintf(title, sizeof(title), "%s #%u", chain ? "Change" : "Receive", (unsigned)idx);
@@ -1756,6 +1758,8 @@ static void build_addresses() {
     lv_obj_align(tb, LV_ALIGN_CENTER, 0, 2);
 
     lv_obj_t *c = card(scr, CW, 0);
+    constexpr int PAD_Y = 6;
+    lv_obj_set_style_pad_ver(c, PAD_Y, 0);
     lv_obj_align(c, LV_ALIGN_TOP_MID, 0, BAR + 2);
     int y0 = 0;
     if (testnet) {
@@ -1764,19 +1768,38 @@ static void build_addresses() {
         lv_obj_align(cl, LV_ALIGN_TOP_LEFT, 0, 0);
         y0 = 20;
     }
-    int h = y0 + address_chunks_at(c, addr, y0);
-    const int card_h = h + 2 * CARD_PY;
+    if (held_ms) {
+        lv_obj_t *note = para(c, "Single-key address: multisig not in use", &inter_13, AMBER);
+        lv_obj_set_width(note, lv_pct(100));
+        lv_obj_set_style_text_align(note, LV_TEXT_ALIGN_LEFT, 0);
+        lv_obj_align(note, LV_ALIGN_TOP_LEFT, 0, y0);
+        lv_obj_update_layout(note);
+        y0 += lv_obj_get_height(note) + 4;
+    }
+    int h;
+    if (ok) {
+        h = y0 + address_chunks_at(c, addr, y0);
+    } else {
+        lv_obj_t *err = text(c, "Couldn't derive this address", &inter_15, RED, LV_TEXT_ALIGN_CENTER);
+        lv_obj_set_width(err, lv_pct(100));
+        lv_obj_align(err, LV_ALIGN_TOP_MID, 0, y0 + 4);
+        lv_obj_update_layout(err);
+        h = y0 + 4 + lv_obj_get_height(err);
+    }
+    const int card_h = h + 2 * PAD_Y;
     lv_obj_set_height(c, card_h);
-    constexpr int GAP = 6, BOTTOM = 4;
-    int avail = H - (BAR + 2) - card_h - GAP - BOTTOM;
-    int qr_px = LV_MIN(QR_PX, avail - 16);
-    if (qr_px < 96) qr_px = 96;
-    lv_obj_t *qr = nullptr;
-    lv_obj_t *qc = qr_card_px(scr, 0, &qr, qr_px);
-    lv_obj_align_to(qc, c, LV_ALIGN_OUT_BOTTOM_MID, 0, GAP);
-    lv_obj_add_flag(qc, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(qc, addr_qr_full_open_cb, LV_EVENT_CLICKED, nullptr);
-    if (addr[0]) qr_set(qr, addr);
+    if (ok) {
+        constexpr int GAP = 6, BOTTOM = 4;
+        int avail = H - (BAR + 2) - card_h - GAP - BOTTOM;
+        int qr_px = LV_MIN(QR_PX, avail - 16);
+        if (qr_px < 96) qr_px = 96;
+        lv_obj_t *qr = nullptr;
+        lv_obj_t *qc = qr_card_px(scr, 0, &qr, qr_px);
+        lv_obj_align_to(qc, c, LV_ALIGN_OUT_BOTTOM_MID, 0, GAP);
+        lv_obj_add_flag(qc, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(qc, addr_qr_full_open_cb, LV_EVENT_CLICKED, nullptr);
+        qr_set(qr, addr);
+    }
     show(scr);
 }
 

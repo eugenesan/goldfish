@@ -61,19 +61,25 @@ the website has [a prompt to hand your own coding agent](https://goldfish.getalb
 2. Connect wallet (in Wallet options): show the public key as a QR, so
    Sparrow (or another wallet app) can set up a watch-only wallet that tracks
    your balance and builds transactions.
-3. Sign transaction: Scan QR on the transaction from your wallet, check the
+3. Addresses (in Wallet options): browse this wallet's receive and change
+   addresses with a QR; the title opens address slots 0-19, the three-dot
+   menu switches Receive/Change, and tapping the QR shows it full screen.
+   A loaded multisig wallet's addresses are shown; otherwise this seed's
+   single-key BIP-84 addresses follow the Network setting (a held multisig
+   for another passphrase is marked "multisig not in use").
+4. Sign transaction: Scan QR on the transaction from your wallet, check the
    amount, fee, change and every address, slide to sign, and scan the signed
    QR back into your wallet to broadcast it. A payment that spends several
    coins needs each coin's previous transaction, to check the fee. Sparrow
    sends them when Goldfish's key was added as an airgapped hardware wallet,
    Krux (it doesn't list Goldfish); Dove (`companion/`) sends them.
-4. Verify address: Scan QR on a receive address to confirm it belongs to your
+5. Verify address: Scan QR on a receive address to confirm it belongs to your
    seed. Signing and verifying share the one scanner.
-5. Child seed: derive a BIP-85 child seed from your seed and a number, then
+6. Child seed: derive a BIP-85 child seed from your seed and a number, then
    sign with it (no words to write down), or export it to another wallet: its
    words, a Standard SeedQR for a phone wallet, or a Compact one for a
    signing device.
-6. Multisig: in Wallet options, Show my key gives this seed's key for a new
+7. Multisig: in Wallet options, Show my key gives this seed's key for a new
    wallet; Load multisig takes the wallet's descriptor QR (or a Coldcard-style
    multisig setup file) to check on the
    device. Then sign that wallet's transactions as one of its cosigners

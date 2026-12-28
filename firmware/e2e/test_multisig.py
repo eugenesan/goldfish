@@ -400,6 +400,12 @@ def test_multisig_screen(dev):
     dev.tap("Use")
     assert dev.screen == "WALLET" and "2 OF 3" not in dev.text()
     dev.tap("Wallet options")
+    dev.tap("Addresses")
+    assert "Receive #0" in dev.texts()
+    assert "Single-key address: multisig not in use" in dev.text()
+    assert address_on_screen(dev).startswith("bc1q")
+    assert dev.read_qr().startswith("bc1q")
+    dev.back()
     dev.tap("Multisig")
     assert "A wallet is loaded for another passphrase." in dev.texts()
     # Still one at a time: Leave it, not load another over it (which a Cancel would lose).

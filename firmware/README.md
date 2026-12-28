@@ -33,8 +33,8 @@ The seed lives in RAM only: Forget seed or unplugging removes it.
    a chip for a passphrase or a multisig wallet). A fingerprint icon marks the
    fingerprint on every screen that shows one. Scan QR for everyday use, and
    Wallet options for the rest:
-   Connect wallet, Passphrase and Multisig, then Back up and Child seed,
-   then Network and Forget seed; the list scrolls
+   Connect wallet, Addresses, Passphrase and Multisig, then Back up and Child
+   seed, then Network and Forget seed; the list scrolls
 3. Scan QR: one scanner for a transaction to sign, an address to verify, or a
    multisig descriptor; the device tells them apart by their format. A tap on
    the picture (or the `1x` chip in its corner) zooms in 2x, for a code too
@@ -58,14 +58,27 @@ The seed lives in RAM only: Forget seed or unplugging removes it.
    Switching the network asks first: to a wallet app it is another wallet.
    Connect wallet is for a single-key wallet only; a multisig key is on the
    Multisig screen
-5. Verify address: tap Scan QR and show it a receive
+5. Addresses (in Wallet options): the address text and QR share one screen,
+   with no scrolling on 240x320 (or the extended screen). The top title is a
+   drop-down (Receive #n / Change #n) listing address slots 0-19; the
+   three-dot menu selects Receive or Change. Each chain keeps its position
+   while the screen is open, and reopening starts at Receive #0. Tapping the
+   QR opens it full screen on black like the signed-PSBT QR; a tap anywhere
+   goes back. When a multisig wallet is loaded its addresses are shown
+   (descriptor network); otherwise this seed's single-key BIP-84 addresses
+   follow the Network setting, with an amber TESTNET caption on testnet. If a
+   multisig descriptor is held for another passphrase, the screen shows the
+   single-key fallback with "Single-key address: multisig not in use". If an
+   address cannot be derived, the screen shows "Couldn't derive this address"
+   with no QR.
+6. Verify address: tap Scan QR and show it a receive
    address (plain or `bitcoin:` URI) from your wallet app; the device checks the first 500 receive and 100 change
    addresses of this seed and says which one it is, or that it isn't yours;
    the amount a URI asks for (`amount=`) is shown too, or flagged if it isn't valid.
    With a multisig wallet loaded (or held for this seed without the passphrase
    now set), this seed's own single-key address isn't shown
    as verified but as "Single-key address": money sent there has no cosigners
-6. Sign transaction: tap Scan QR and show it a PSBT
+7. Sign transaction: tap Scan QR and show it a PSBT
    (animated UR `crypto-psbt`, or a single base64 frame), review the amount, fee and change, check each output's
    address, slide to sign (a drag from the knob; a tap on the track does nothing), then show the signed PSBT as an animated UR: 30-byte
    fragments (SeedSigner's size) in alphanumeric mode at ECC low, so each frame

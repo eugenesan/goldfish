@@ -168,7 +168,7 @@ static void place_bottom(lv_obj_t *o) { lv_obj_align(o, LV_ALIGN_BOTTOM_MID, 0, 
 // wallet this is or throws something away: what will happen, Cancel, and the
 // step's own word on the button. It sits on the top layer, so the screen under
 // it and its state stay as they are; any change of screen closes it.
-static lv_obj_t *ask_scrim, *menu_scrim, *word_list_scrim;   // a question; Enter words' menu; its word list
+static lv_obj_t *ask_scrim, *menu_scrim, *word_list_scrim, *addr_list_scrim;   // questions/menus/dropdowns
 static void (*ask_run)();
 static void word_list_close() {
     if (word_list_scrim) {
@@ -176,6 +176,13 @@ static void word_list_close() {
         lv_obj_delete_async(word_list_scrim);
     }
     word_list_scrim = nullptr;
+}
+static void addr_list_close() {
+    if (addr_list_scrim) {
+        lv_obj_add_flag(addr_list_scrim, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_delete_async(addr_list_scrim);
+    }
+    addr_list_scrim = nullptr;
 }
 static void ask_close() {
     if (ask_scrim) {
@@ -190,6 +197,7 @@ static void ask_close() {
     }
     menu_scrim = nullptr;
     word_list_close();
+    addr_list_close();
 }
 void ui_confirm(bool yes) {
     void (*run)() = ask_run;
@@ -275,6 +283,7 @@ static lv_obj_t *scroll_area(lv_obj_t *scr, int y) {
 // 41-module code 4 px.
 constexpr int QR_PX = 165;               // the code itself: 33 modules x 5 px
 constexpr int QR_CARD = QR_PX + 16;      // plus the white quiet zone
+constexpr int QR_FULL = 212;             // full-screen view, drawn within QR_FIT unless zoom asks more
 static const lv_color_t QR_LIGHT = lv_color_white();
 // A 1-bit canvas for a QR, side x side, in the given static buffer: palette
 // index 0 light, 1 dark.
@@ -289,10 +298,10 @@ static lv_obj_t *qr_canvas(lv_obj_t *parent, lv_draw_buf_t *buf, uint8_t *data, 
     return qr;
 }
 
-static lv_obj_t *qr_card(lv_obj_t *parent, int y, lv_obj_t **qr_out) {
+static lv_obj_t *qr_card_px(lv_obj_t *parent, int y, lv_obj_t **qr_out, int px) {
     lv_obj_t *c = lv_obj_create(parent);
     lv_obj_remove_style_all(c);
-    lv_obj_set_size(c, QR_CARD, QR_CARD);
+    lv_obj_set_size(c, px + 16, px + 16);
     lv_obj_set_style_bg_color(c, QR_LIGHT, 0);
     lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(c, 16, 0);
@@ -301,9 +310,12 @@ static lv_obj_t *qr_card(lv_obj_t *parent, int y, lv_obj_t **qr_out) {
     lv_obj_align(c, LV_ALIGN_TOP_MID, 0, y);
     static uint8_t buf_data[LV_DRAW_BUF_SIZE(QR_PX, QR_PX, LV_COLOR_FORMAT_I1)];
     static lv_draw_buf_t buf;
-    lv_obj_t *qr = qr_canvas(c, &buf, buf_data, sizeof(buf_data), QR_PX);
+    lv_obj_t *qr = qr_canvas(c, &buf, buf_data, sizeof(buf_data), px);
     *qr_out = qr;
     return c;
+}
+static lv_obj_t *qr_card(lv_obj_t *parent, int y, lv_obj_t **qr_out) {
+    return qr_card_px(parent, y, qr_out, QR_PX);
 }
 
 // Draws text (NUL-terminated) into a qr_card's canvas, and into `also` if
@@ -2132,13 +2144,14 @@ static void build_passphrase() {
 }
 
 static void backup_options_cb(lv_event_t *);
+static void addresses_start_cb(lv_event_t *);
 
 // Groups by what a row works on and how often: the wallet (Connect wallet once
-// per wallet, Passphrase every time one is used, as nothing is saved), then
-// the seed itself (backed up once, so below the fold), then the rare ones:
-// Network and Forget seed. Only Connect wallet, the step every setup needs,
-// has an orange icon; the rest are grey. Every row says what it does. The list
-// scrolls, so more options can join it.
+// per wallet, Addresses to browse receive/change addresses, Passphrase every
+// time one is used, as nothing is saved), then the seed itself (backed up once,
+// so below the fold), then the rare ones: Network and Forget seed. Only Connect
+// wallet, the step every setup needs, has an orange icon; the rest are grey.
+// Every row says what it does. The list scrolls, so more options can join it.
 static void build_wallet_options() {
     lv_obj_t *scr = screen();
     topbar(scr, "Options", to_wallet_cb);
@@ -2164,6 +2177,7 @@ static void build_wallet_options() {
     struct Row { const char *icon, *title, *sub; lv_event_cb_t cb; void *ud; };
     const Row rows[] = {
         {ICON_WALLET, "Connect wallet", "Set up watch-only", go_cb, GO(UI_EXPORT_XPUB)},
+        {ICON_QR, "Addresses", "Receive and change", addresses_start_cb, nullptr},
         {ICON_SHIELD, "Passphrase", wallet_has_passphrase() ? "On, tap to change" : "Optional extra word", go_cb,
          GO(UI_PASSPHRASE)},
         {ICON_USERS, "Multisig", ms_sub, go_cb, GO(UI_MULTISIG_OPTIONS)},
@@ -2172,7 +2186,7 @@ static void build_wallet_options() {
         {ICON_COINS, "Network", wallet_testnet() ? "Testnet" : "Mainnet", go_cb, GO(UI_NETWORK)},
         {ICON_TRASH, "Forget seed", "Power off does it too", go_cb, GO(UI_WIPE_CONFIRM)},
     };
-    const int groups[] = {3, 2, 2};
+    const int groups[] = {4, 2, 2};
     int at = 0;
     for (int g = 0; g < 3; g++) {
         int n = groups[g];
@@ -2196,6 +2210,258 @@ static void build_wallet_options() {
 }
 
 static int address_chunks(lv_obj_t *parent, const char *a);
+static int address_chunks_at(lv_obj_t *parent, const char *a, int y);
+
+// ---------------------------------------------------------------- addresses
+// Wallet options -> Addresses: browse this wallet's receive (chain 0) and
+// change (chain 1) addresses. The top title is a drop-down (like Enter words'
+// word list) for jumping between address slots; the three-dot menu selects
+// Receive/Change. The active multisig wallet is used when one is loaded;
+// otherwise this seed's single-key BIP-84 wallet on the Network setting's
+// network (like Connect wallet). The address text card and QR are sized to
+// share one 240x320 screen without scrolling. Each chain keeps its own
+// position while open; opening it again starts at Receive #0.
+static int addr_chain;
+static uint32_t addr_index[2];
+constexpr uint32_t ADDR_BROWSE_SLOTS = 20;   // BIP44 gap limit
+
+static void addresses_start_cb(lv_event_t *) {
+    addr_chain = 0;
+    addr_index[0] = addr_index[1] = 0;
+    ui_goto(UI_ADDRESSES);
+}
+static void addr_chain_cb(lv_event_t *e) {
+    const intptr_t what = (intptr_t)lv_event_get_user_data(e);
+    ask_close();
+    if (ui_current() != UI_ADDRESSES || (what != 0 && what != 1)) return;
+    if ((int)what != addr_chain) {
+        addr_chain = (int)what;
+        ui_goto(UI_ADDRESSES);
+    }
+}
+static void addr_menu_open();
+static void addr_menu_click_cb(lv_event_t *) { addr_menu_open(); }
+static void addr_menu_open() {
+    if (ui_current() != UI_ADDRESSES) return;
+    ask_close();
+    menu_scrim = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(menu_scrim);
+    lv_obj_set_size(menu_scrim, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(menu_scrim, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(menu_scrim, LV_OPA_30, 0);
+    lv_obj_add_flag(menu_scrim, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(menu_scrim, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(menu_scrim, [](lv_event_t *) { ask_close(); }, LV_EVENT_CLICKED, nullptr);
+    constexpr int IN = 196, ROW = 44, SEG = 66;
+    lv_obj_t *c = card(menu_scrim, IN + 16, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_all(c, 8, 0);
+    lv_obj_set_style_pad_row(c, 0, 0);
+    lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
+    lv_obj_align(c, LV_ALIGN_TOP_RIGHT, -6, BAR - 4);
+    auto pair = [&](const char *label, const char *a, const char *b, intptr_t va, intptr_t vb, bool second) {
+        lv_obj_t *row = lv_obj_create(c);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_size(row, IN, ROW);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_align(text(row, label, &inter_15, TEXT), LV_ALIGN_LEFT_MID, 6, 0);
+        lv_obj_t *sw = lv_obj_create(row);
+        lv_obj_remove_style_all(sw);
+        lv_obj_remove_flag(sw, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(sw, 2 * SEG + 4, 32);
+        lv_obj_align(sw, LV_ALIGN_RIGHT_MID, -2, 0);
+        lv_obj_set_style_radius(sw, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(sw, SURFACE_2, 0);
+        lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, 0);
+        for (int i = 0; i < 2; i++) {
+            const bool on = (i == 1) == second;
+            lv_obj_t *k = lv_button_create(sw);
+            lv_obj_remove_style_all(k);
+            lv_obj_set_size(k, SEG, 28);
+            lv_obj_align(k, i ? LV_ALIGN_RIGHT_MID : LV_ALIGN_LEFT_MID, i ? -2 : 2, 0);
+            lv_obj_set_ext_click_area(k, 6);
+            lv_obj_set_style_radius(k, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(k, ACCENT_DIM, 0);
+            lv_obj_set_style_bg_opa(k, on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+            lv_obj_add_event_cb(k, addr_chain_cb, LV_EVENT_CLICKED, (void *)(i ? vb : va));
+            lv_obj_center(text(k, i ? b : a, &inter_13, on ? ACCENT : TEXT_2));
+        }
+    };
+    pair("Chain", "Receive", "Change", 0, 1, addr_chain == 1);
+}
+
+static void addr_list_select_cb(lv_event_t *e) {
+    const int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (ui_current() != UI_ADDRESSES || i < 0 || i >= (int)ADDR_BROWSE_SLOTS) return;
+    addr_index[addr_chain] = uint32_t(i);
+    addr_list_close();
+    ui_goto(UI_ADDRESSES);
+}
+static void addr_list_open() {
+    if (ui_current() != UI_ADDRESSES) return;
+    ask_close();
+    addr_list_scrim = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(addr_list_scrim);
+    lv_obj_set_size(addr_list_scrim, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(addr_list_scrim, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(addr_list_scrim, LV_OPA_30, 0);
+    lv_obj_add_flag(addr_list_scrim, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(addr_list_scrim, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(addr_list_scrim, [](lv_event_t *) { addr_list_close(); }, LV_EVENT_CLICKED, nullptr);
+
+    constexpr int ROW_H = 40, PAD = 4;
+    int max_rows = (scr_h() - BAR - 12) / ROW_H;
+    if (max_rows > 8) max_rows = 8;
+    if (max_rows < 3) max_rows = 3;
+    const int visible = (int)ADDR_BROWSE_SLOTS < max_rows ? (int)ADDR_BROWSE_SLOTS : max_rows;
+    const int cw = W - 12, ch = visible * ROW_H + 2 * PAD + 2;
+    lv_obj_t *c = card(addr_list_scrim, cw, ch);
+    lv_obj_set_style_pad_all(c, PAD, 0);
+    lv_obj_add_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(c, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(c, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, BAR - 2);
+    const int inner = cw - 2 * PAD - 2;
+    const int cur = (int)addr_index[addr_chain];
+    const char *chain = addr_chain ? "Change" : "Receive";
+    for (int i = 0; i < (int)ADDR_BROWSE_SLOTS; i++) {
+        char row[32];
+        snprintf(row, sizeof(row), "%d  %s", i, chain);
+        lv_obj_t *w = text(c, row, &mono_16, i == cur ? ACCENT : TEXT, LV_TEXT_ALIGN_LEFT);
+        lv_label_set_long_mode(w, LV_LABEL_LONG_CLIP);
+        lv_obj_set_size(w, inner, ROW_H);
+        lv_obj_set_pos(w, 0, i * ROW_H);
+        lv_obj_set_style_pad_left(w, 10, 0);
+        lv_obj_set_style_pad_top(w, 11, 0);
+        lv_obj_set_style_radius(w, 8, 0);
+        if (i == cur) {
+            lv_obj_set_style_bg_color(w, ACCENT_DIM, 0);
+            lv_obj_set_style_bg_opa(w, LV_OPA_COVER, 0);
+        }
+        lv_obj_set_style_bg_color(w, SURFACE_2, LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(w, LV_OPA_COVER, LV_STATE_PRESSED);
+        lv_obj_add_flag(w, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(w, addr_list_select_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    }
+    lv_obj_update_layout(c);
+    if (cur >= visible) lv_obj_scroll_to_y(c, (cur - visible + 1) * ROW_H, LV_ANIM_OFF);
+}
+
+// Tapping the address QR fills the screen with the same large QR and light
+// border as the signed-PSBT full-screen view; a tap anywhere closes it.
+static lv_obj_t *addr_qr_full;
+static char addr_qr_text[96];   // public address shown in the full-screen QR
+static void addr_qr_full_deleted_cb(lv_event_t *) { addr_qr_full = nullptr; }
+static void addr_qr_full_close_cb(lv_event_t *) {
+    if (addr_qr_full) lv_obj_delete(addr_qr_full);
+    addr_qr_full = nullptr;
+}
+static void addr_qr_full_open_cb(lv_event_t *) {
+    if (addr_qr_full || !addr_qr_text[0]) return;
+    addr_qr_full = lv_obj_create(lv_screen_active());
+    lv_obj_remove_style_all(addr_qr_full);
+    lv_obj_set_size(addr_qr_full, W, H);
+    lv_obj_set_pos(addr_qr_full, 0, 0);
+    lv_obj_set_style_bg_color(addr_qr_full, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(addr_qr_full, LV_OPA_COVER, 0);
+    lv_obj_add_flag(addr_qr_full, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(addr_qr_full, addr_qr_full_close_cb, LV_EVENT_CLICKED, nullptr);
+    lv_obj_add_event_cb(addr_qr_full, addr_qr_full_deleted_cb, LV_EVENT_DELETE, nullptr);
+    lv_obj_t *sq = lv_obj_create(addr_qr_full);   // the light quiet zone around it
+    lv_obj_remove_style_all(sq);
+    lv_obj_set_size(sq, W, W);
+    lv_obj_set_style_bg_color(sq, QR_LIGHT, 0);
+    lv_obj_set_style_bg_opa(sq, LV_OPA_COVER, 0);
+    lv_obj_center(sq);
+    lv_obj_remove_flag(sq, LV_OBJ_FLAG_CLICKABLE);
+    static uint8_t buf_data[LV_DRAW_BUF_SIZE(QR_FULL, QR_FULL, LV_COLOR_FORMAT_I1)];
+    static lv_draw_buf_t buf;
+    lv_obj_t *canvas = qr_canvas(sq, &buf, buf_data, sizeof(buf_data), QR_FULL);
+    lv_obj_remove_flag(canvas, LV_OBJ_FLAG_CLICKABLE);
+    qr_set(canvas, addr_qr_text, nullptr, qrcodegen_Mask_AUTO, 0);
+    lv_obj_align(text(addr_qr_full, ICON_CLOSE, &inter_17_semi, lv_color_white()), LV_ALIGN_TOP_RIGHT, -14, 11);
+}
+static void addr_qr_full_close() {
+    if (addr_qr_full) lv_obj_delete(addr_qr_full);
+    addr_qr_full = nullptr;
+}
+
+static void build_addresses() {
+    lv_obj_t *scr = screen();
+    const MsInfo *ms = multisig_info();
+    const bool held_ms = !ms && multisig_other_key();
+    const bool testnet = ms ? ms->testnet : wallet_testnet();
+    const int chain = addr_chain == 1 ? 1 : 0;
+    const uint32_t idx = addr_index[chain];
+    char addr[96] = "";
+    const bool ok = ms ? multisig_address(chain, idx, addr, sizeof(addr)) > 0
+                       : address_at(testnet, chain, (int)idx, addr, sizeof(addr)) > 0;
+    if (ok) snprintf(addr_qr_text, sizeof(addr_qr_text), "%s", addr);
+    else addr_qr_text[0] = 0;
+
+    char title[24];
+    snprintf(title, sizeof(title), "%s #%u", chain ? "Change" : "Receive", (unsigned)idx);
+    lv_obj_t *bar = topbar(scr, "", to_menu_cb);
+    menu_dots_cb(bar, addr_menu_click_cb);
+    lv_obj_t *tb = lv_button_create(bar);
+    lv_obj_remove_style_all(tb);
+    lv_obj_set_size(tb, LV_SIZE_CONTENT, 44);
+    lv_obj_set_flex_flow(tb, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(tb, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_hor(tb, 10, 0);
+    lv_obj_set_style_pad_column(tb, 4, 0);
+    lv_obj_set_style_radius(tb, 10, 0);
+    lv_obj_set_style_bg_color(tb, SURFACE_2, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(tb, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(tb, [](lv_event_t *) { addr_list_open(); }, LV_EVENT_CLICKED, nullptr);
+    text(tb, title, &inter_17_semi, TEXT);
+    text(tb, LV_SYMBOL_DOWN, &lv_font_montserrat_14, TEXT_3);
+    lv_obj_align(tb, LV_ALIGN_CENTER, 0, 2);
+
+    lv_obj_t *c = card(scr, CW, 0);
+    constexpr int PAD_Y = 6;
+    lv_obj_set_style_pad_ver(c, PAD_Y, 0);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, BAR + 2);
+    int y0 = 0;
+    if (testnet) {
+        lv_obj_t *cl = caption(c, "TESTNET");
+        lv_obj_set_style_text_color(cl, AMBER, 0);
+        lv_obj_align(cl, LV_ALIGN_TOP_LEFT, 0, 0);
+        y0 = 20;
+    }
+    if (held_ms) {
+        lv_obj_t *note = para(c, "Single-key address: multisig not in use", &inter_13, AMBER);
+        lv_obj_set_width(note, lv_pct(100));
+        lv_obj_set_style_text_align(note, LV_TEXT_ALIGN_LEFT, 0);
+        lv_obj_align(note, LV_ALIGN_TOP_LEFT, 0, y0);
+        lv_obj_update_layout(note);
+        y0 += lv_obj_get_height(note) + 4;
+    }
+    int h;
+    if (ok) {
+        h = y0 + address_chunks_at(c, addr, y0);
+    } else {
+        lv_obj_t *err = text(c, "Couldn't derive this address", &inter_15, RED, LV_TEXT_ALIGN_CENTER);
+        lv_obj_set_width(err, lv_pct(100));
+        lv_obj_align(err, LV_ALIGN_TOP_MID, 0, y0 + 4);
+        lv_obj_update_layout(err);
+        h = y0 + 4 + lv_obj_get_height(err);
+    }
+    const int card_h = h + 2 * PAD_Y;
+    lv_obj_set_height(c, card_h);
+    if (ok) {
+        constexpr int GAP = 6, BOTTOM = 4;
+        int avail = H - (BAR + 2) - card_h - GAP - BOTTOM;
+        int qr_px = LV_MIN(QR_PX, avail - 16);
+        if (qr_px < 96) qr_px = 96;
+        lv_obj_t *qr = nullptr;
+        lv_obj_t *qc = qr_card_px(scr, 0, &qr, qr_px);
+        lv_obj_align_to(qc, c, LV_ALIGN_OUT_BOTTOM_MID, 0, GAP);
+        lv_obj_add_flag(qc, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(qc, addr_qr_full_open_cb, LV_EVENT_CLICKED, nullptr);
+        qr_set(qr, addr);
+    }
+    show(scr);
+}
 
 // A public key as a QR, and under it what's in it: the start and end of the
 // key, to compare with what the wallet app imported, and "Tap for extra
@@ -5959,14 +6225,14 @@ static void build_psbt_overview() {
 
 // Address in groups of four, alternating brightness so it can be compared
 // chunk by chunk against the wallet. Four groups per line. Returns the height.
-static int address_chunks(lv_obj_t *parent, const char *a) {
+static int address_chunks_at(lv_obj_t *parent, const char *a, int y) {
     lv_obj_t *box = lv_obj_create(parent);
     lv_obj_remove_style_all(box);
     lv_obj_set_size(box, lv_pct(100), LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(box, LV_FLEX_FLOW_ROW_WRAP);
     lv_obj_set_style_pad_column(box, 6, 0);
     lv_obj_set_style_pad_row(box, 4, 0);
-    lv_obj_align(box, LV_ALIGN_TOP_LEFT, 0, 20);
+    lv_obj_align(box, LV_ALIGN_TOP_LEFT, 0, y);
     size_t n = strlen(a);
     for (size_t g = 0; g * 4 < n; g++) {
         char chunk[5];
@@ -5976,6 +6242,7 @@ static int address_chunks(lv_obj_t *parent, const char *a) {
     lv_obj_update_layout(box);
     return lv_obj_get_height(box);
 }
+static int address_chunks(lv_obj_t *parent, const char *a) { return address_chunks_at(parent, a, 20); }
 
 void ui_next_output() {
     if (out_index + 1 < review.n_outputs) { out_index++; ui_goto(UI_PSBT_OUTPUT); }
@@ -6193,7 +6460,6 @@ static uint32_t anim_seq;
 
 // Tap the QR: it fills the screen's width on black (33 modules at 6 px in a 3-module
 // light border); tap again to go back.
-constexpr int QR_FULL = 212;   // drawn within QR_FIT, unless the zoom buttons ask for more
 static lv_obj_t *qr_full, *qr_full_canvas;
 
 // Full screen only, in the black above the QR: how fine the frames are, for a
@@ -8461,6 +8727,7 @@ void ui_power_button_long() {
 
 void ui_goto(UiScreen s) {
     ask_close();
+    addr_qr_full_close();
     ui_screensaver(false);
     if (sk_timer) { lv_timer_delete(sk_timer); sk_timer = nullptr; }
     if (s != UI_SK_BUSY && sk_poll_timer) { lv_timer_delete(sk_poll_timer); sk_poll_timer = nullptr; }
@@ -8517,6 +8784,7 @@ void ui_goto(UiScreen s) {
         case UI_SCAN: build_scan(SCAN_WALLET); break;
         case UI_VERIFY_RESULT: build_verify(); break;
         case UI_EXPORT_XPUB: build_export_xpub(); break;
+        case UI_ADDRESSES: build_addresses(); break;
         case UI_NETWORK: build_network(); break;
         case UI_WIPE_CONFIRM: build_wipe_confirm(); break;
         case UI_PSBT_ERROR: build_psbt_error(); break;

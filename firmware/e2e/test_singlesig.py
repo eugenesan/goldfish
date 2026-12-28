@@ -12,7 +12,7 @@ from embit.script import Script
 from device import qr_image
 
 from flows import (address_on_screen, connect_wallet, fingerprint_on_screen, load_by_qr, load_by_words,
-                   review_and_sign, type_words, verify_address, words_menu)
+                   review_and_sign, set_network, type_words, verify_address, words_menu)
 from hostwallet import NET, Seed, Wallet, psbt_parts, read_psbt, seedqr
 
 MNEMONIC = "crew marble private differ race truly blush basket crater affair prepare unique"
@@ -170,6 +170,69 @@ def test_addresses_of_other_wallets_are_refused(dev):
     assert "Address verified" in result and "CHANGE #42" in result
     result = verify_address(dev, stranger_address(3))
     assert "Not from this seed" in result
+
+
+def test_wallet_addresses_browse_receive_and_change(dev):
+    """Wallet options -> Addresses: the address text and QR share one screen;
+    the title opens an address-slot dropdown, the three-dot menu switches
+    Receive/Change, and each chain keeps its position until reopened."""
+    wallet = linked_wallet(dev)
+    dev.tap("Wallet options")
+    dev.tap("Addresses")
+    assert dev.screen == "ADDRESSES", dev.text()
+    assert "Receive #0" in dev.texts() and "TESTNET" in dev.texts()
+    assert "RECEIVE ADDRESS" not in dev.text()
+    assert address_on_screen(dev) == wallet.address(0)
+    chunks = [wallet.address(0)[i:i + 4] for i in range(0, len(wallet.address(0)), 4)]
+    labels = [w for w in dev.widgets() if w.kind == "label"]
+    assert all(any(w.text == c and w.on for w in labels) for c in chunks)
+    assert dev.read_qr() == wallet.address(0)   # no scrolling needed
+    dev.cmd("tap 120 230")                      # tap the QR: full-screen view
+    assert dev.screenshot().convert("L").getpixel((120, 4)) == 0
+    assert dev.read_qr() == wallet.address(0)
+    dev.cmd("tap 120 160")                      # tap anywhere goes back
+    assert dev.screenshot().convert("L").getpixel((120, 4)) > 200
+    assert dev.screen == "ADDRESSES"
+    dev.tap("Receive #0")
+    assert "1  Receive" in dev.texts()
+    dev.tap("1  Receive")
+    assert "Receive #1" in dev.texts()
+    assert address_on_screen(dev) == wallet.address(1)
+    assert dev.read_qr() == wallet.address(1)
+    dev.cmd("tap %d 26" % (dev.screenshot().size[0] - 22))
+    assert "Chain" in dev.texts() and "Change" in dev.texts()
+    dev.tap("Change")
+    assert dev.screen == "ADDRESSES" and "Change #0" in dev.texts()
+    assert address_on_screen(dev) == wallet.address(0, change=True)
+    dev.tap("Change #0")
+    dev.tap("1  Change")
+    assert "Change #1" in dev.texts()
+    assert address_on_screen(dev) == wallet.address(1, change=True)
+    dev.cmd("tap %d 26" % (dev.screenshot().size[0] - 22))
+    dev.tap("Receive")
+    assert "Receive #1" in dev.texts()
+    dev.back()
+    assert dev.screen == "WALLET_OPTIONS"
+    dev.tap("Addresses")
+    assert "Receive #0" in dev.texts()
+
+
+def test_wallet_addresses_use_network_setting(dev):
+    """Addresses uses the Network setting's network for the single-key wallet
+    (like Connect wallet), and the TESTNET pill appears after switching."""
+    load_by_words(dev, MNEMONIC)
+    dev.tap("Wallet options")
+    dev.tap("Addresses")
+    assert dev.screen == "ADDRESSES" and "TESTNET" not in dev.texts()
+    assert "Receive #0" in dev.texts()
+    main = address_on_screen(dev)
+    assert main.startswith("bc1q")
+    dev.back()
+    set_network(dev, "Testnet")
+    dev.tap("Addresses")
+    assert "TESTNET" in dev.texts()
+    test = address_on_screen(dev)
+    assert test.startswith("tb1q") and test != main
 
 
 def test_scan_qr_zoom_chip_and_picture_trigger(dev):

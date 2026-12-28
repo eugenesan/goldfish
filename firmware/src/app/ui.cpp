@@ -4223,7 +4223,9 @@ static void page_add_cb(lv_event_t *) { ui_page_add(); }
 static void page_confirm_cb(lv_event_t *) { ui_page_confirm(); }
 static void page_leave() {
     page_flow_wipe();
-    ui_goto(UI_ENTER_WORDS);
+    // Back to a fresh scanner, not the typed-word editor: the page flow is
+    // entered from Scan seed now (the old camera-in-Enter-words path is gone).
+    ui_goto(UI_SCAN_SEED);
 }
 static void page_back_cb(lv_event_t *) {
     if (page_picking_extra) { page_picking_extra = false; ui_goto(UI_PAGE_REVIEW); return; }   // cancel picking

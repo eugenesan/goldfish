@@ -84,6 +84,13 @@ lv_obj_t *topbar(lv_obj_t *scr, const char *title, lv_event_cb_t back_cb, const 
     if (pill) {
         lv_obj_t *p = chip(bar, pill, pfg, pbg);
         lv_obj_align(p, LV_ALIGN_RIGHT_MID, -10, 2);
+        // A long pill (e.g. UNIFIED|ALL) would cover the centred title: move
+        // the title left of the pill when the two would overlap.  Widths are
+        // measured from the fonts so this works before the first layout pass.
+        int tw = lv_text_get_width(title, strlen(title), &inter_17_semi, 0);
+        int pw = lv_text_get_width(pill, strlen(pill), &inter_13, 1) + 18;
+        int title_left = (W - tw) / 2, pill_left = W - 10 - pw;
+        if (title_left + tw + 6 > pill_left) lv_obj_align(t, LV_ALIGN_LEFT_MID, back_cb ? 50 : 10, 2);
     }
     return bar;
 }

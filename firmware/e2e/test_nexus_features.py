@@ -173,8 +173,16 @@ def test_unified_sighash_review_and_sign(dev):
     dev.scan(psbt.to_base64())
     assert dev.screen == "PSBT_OVERVIEW", dev.text()
     assert "UNIFIED|ALL" in dev.text()
+    assert ("This transaction uses Unified SIGHASH (0x21) and is valid only on XBT "
+            "(Bitcoin on Blake2b). Sign only if that is your intention.") in dev.text()
+    top = [w for w in dev.widgets() if w.kind == "label" and w.y1 < 48]
+    title = next(w for w in top if w.text == "Review")
+    chip = next(w for w in top if w.text == "UNIFIED|ALL")
+    assert title.x2 < chip.x1, (title, chip)   # the pill must not cover the title
     signed, (overview, pay, change, confirm) = review_and_sign(dev)
     assert "UNIFIED|ALL" in overview
+    assert "This only signs. Your wallet sends it." in confirm
+    assert "XBT" not in confirm and "UNIFIED (0x21)" not in confirm
     sig = next(iter(signed.inputs[0].partial_sigs.values()))
     assert sig[-1] == 0x21
 

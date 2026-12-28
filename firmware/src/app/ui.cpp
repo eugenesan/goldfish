@@ -5945,7 +5945,7 @@ static void build_psbt_overview() {
     lv_obj_t *kvc = kv_card(area, rows, nrows);
     if (uni) {
         lv_obj_t *w = text(area,
-                           "UNIFIED sighash (0x21) is not valid on BTC — this PSBT is likely from XBT (eX Bitcoin). Sign only if that is your intention.",
+                           "This transaction uses Unified SIGHASH (0x21) and is valid only on XBT (Bitcoin on Blake2b). Sign only if that is your intention.",
                            &inter_13, AMBER, LV_TEXT_ALIGN_LEFT);
         lv_label_set_long_mode(w, LV_LABEL_LONG_WRAP);
         lv_obj_set_width(w, CW);
@@ -6158,11 +6158,7 @@ static void build_psbt_sign() {
     swipe_hint = text(sl, "Slide to sign", &inter_15, TEXT_2);
     lv_obj_align(swipe_hint, LV_ALIGN_CENTER, 14, 0);
 
-    lv_obj_t *foot = text(scr,
-                          review.has_unified
-                              ? "UNIFIED (0x21): XBT, not BTC. Sign only if intended."
-                              : "This only signs. Your wallet sends it.",
-                          &inter_13, review.has_unified ? AMBER : TEXT_3);
+    lv_obj_t *foot = text(scr, "This only signs. Your wallet sends it.", &inter_13, TEXT_3);
     lv_obj_align(foot, LV_ALIGN_BOTTOM_MID, 0, -M);
 
     // The fee note goes under the card; when long amounts stacked under their

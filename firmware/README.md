@@ -455,8 +455,12 @@ an input that is already finalized, a full previous transaction that isn't the
 one spent or disagrees with the witness UTXO, and a redeem script (or a witness
 script on a single-sig input) are refused as invalid. More than 16 outputs are
 refused too, since review couldn't show them all, and so is a sighash other
-than ALL, which would leave outputs or inputs out of the signature. So is a
-payment to a script with no address (bare multisig, P2PK, coins burnt to
+than ALL or UNIFIED|ALL (0x21), which would leave outputs or inputs out of
+the signature. For 0x21, review adds a Sighash row and an amber warning:
+"This transaction uses Unified SIGHASH (0x21) and is valid only on XBT
+(Bitcoin on Blake2b). Sign only if that is your intention." The Confirm
+screen keeps the ordinary "This only signs. Your wallet sends it." footer
+instead of repeating the warning. So is a payment to a script with no address (bare multisig, P2PK, coins burnt to
 `OP_RETURN`): the screen couldn't show where it goes. An `OP_RETURN` of zero
 moves nothing and is still signed, shown as a non-standard output. A payment
 to an address that isn't P2PKH, P2SH, P2WPKH, P2WSH or P2TR is refused as

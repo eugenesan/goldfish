@@ -378,9 +378,10 @@ No). Standard writes each word as `NN word` with spaces between words
 marble ...`) and counts those spaces in the 60-character rows; on screen the
 number and word are drawn in fixed columns so words stay aligned even with
 Pad 0 off. Compact writes the first four letters of each word (`crew marb
-priv ...`). Both use the same `mono_22` word size as Back up -> Words; Compact
-shows four-letter words in two columns with a fixed gray number column and a
-visible space after the number. Tapping a word turns it into a green pill to
+priv ...`). Both use the same `mono_22` word size and the same single-column
+display as Back up -> Words, one word per line in reading order; Compact cuts
+each word to four letters and draws its number gray, with a visible space
+after the number. Tapping a word turns it into a green pill to
 mark it as written; tapping again clears it. Spread Yes balances words evenly
 across sides and splits each side's words evenly across its rows (e.g. 6+6);
 Spread No packs rows to capacity to use fewer rows/sides (e.g. 8+4 instead of

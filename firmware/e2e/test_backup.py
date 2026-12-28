@@ -314,9 +314,9 @@ def has_row(dev, side, row, chars):
 
 
 def test_backup_as_disk_standard_and_compact(dev):
-    """Back up, Disk: offline warning, then the standard layout (numbered full
-    words in mono cells in two columns) and the compact layout (first four
-    letters with gray numbers), with per-row Side · Row and chars headers."""
+    """Back up, Disk: offline warning, then the unified single-column layout
+    with numbered full words (Standard) and first four letters with gray
+    numbers (Compact), with per-row Side · Row and chars headers."""
     load_by_words(dev, MNEMONIC)
     open_disk(dev)
     assert dev.screen == "BACKUP_WARNING" and "this disk" in dev.text()
@@ -343,7 +343,8 @@ def test_backup_as_disk_standard_and_compact(dev):
     rows = disk_rows(dev, compact=True)
     assert rows == ["crew marb priv diff race trul", "blus bask crat affa prep uniq"], rows
     ws = {w.text: w for w in dev.widgets() if w.kind == "label" and w.text in ("01 crew", "02 marb")}
-    assert ws["01 crew"].y1 == ws["02 marb"].y1 and ws["01 crew"].x2 < ws["02 marb"].x1
+    assert ws["01 crew"].y1 < ws["02 marb"].y1
+    assert ws["01 crew"].x1 == ws["02 marb"].x1
     # The rendered cell has a visible space between the gray number and word.
     img = dev.screenshot("disk_compact_gap.ppm").convert("RGB")
     w = ws["01 crew"]
@@ -362,7 +363,8 @@ def test_backup_as_disk_standard_and_compact(dev):
 def test_disk_24_words_standard_two_sides_compact_one_side(dev):
     """A 24-word seed with room for the spaces: standard spans two sides
     (6 words per row), all shown in one scrollable list with no Next side
-    button; compact puts all 24 words on one side, split 12+12 across rows."""
+    button; compact puts all 24 words on one side, split 12+12 across rows,
+    in the same single-column display."""
     mnemonic = ("grunt spoon bleak can blush warm farm fame country file argue melody "
                 "future version donor best property labor style sign oppose mixture air weapon")
     assert bip39.mnemonic_is_valid(mnemonic)
@@ -449,7 +451,7 @@ def test_disk_menu_rows_and_pad_zero(dev):
     """Disk's three-dot menu chooses Layout Standard/Compact, 1/2 rows and
     Pad 0 Yes/No. Changing them recomputes sides, splitting words evenly; all
     sides are in one scrollable list. Compact splits its words across both
-    rows when rows=2."""
+    rows when rows=2 and uses the same single-column display as Standard."""
     load_by_words(dev, MNEMONIC)
     open_disk(dev)
     dev.tap("I understand")

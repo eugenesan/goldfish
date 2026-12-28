@@ -5167,8 +5167,9 @@ static void build_backup_numbers() {
 // between numbers/words and between words; compact writes the first four
 // letters in fixed 5-character places ("abcd abcd ..."). Spread Yes balances
 // words evenly across the minimum sides and their rows; Spread No packs rows
-// greedily. The rows are drawn as word cells in two columns so words never
-// wrap mid-word.
+// greedily. Standard and Compact share the same single-column display, one
+// word per line in reading order; Compact cuts words to four letters and draws
+// their numbers gray.
 static void disk_std_token(char *buf, size_t cap, const uint16_t *idx, int j) {
     if (disk_layout_pad) snprintf(buf, cap, "%02d %s", j + 1, seed_word(idx[j]));
     else snprintf(buf, cap, "%d %s", j + 1, seed_word(idx[j]));
@@ -5582,8 +5583,7 @@ static void build_backup_disk() {
         snprintf(disk_labels[wi], sizeof(disk_labels[wi]), "%s %s", disk_nums[wi], disk_cells[wi]);
     }
     const int grid_w = CW - 6;   // card border + 2 px padding either side
-    constexpr int LINE_H = 23, COL_GAP = 4;   // mono_22 line height
-    const int cell_w = (grid_w - COL_GAP) / 2;
+    constexpr int LINE_H = 23;   // mono_22 line height
     for (int row = 0; row < disk_rows_n; row++) {
         if (!disk_row_count[row]) continue;
         const int side_no = disk_row_side[row] ? disk_row_side[row] : 1;
@@ -5607,25 +5607,21 @@ static void build_backup_disk() {
         text(hdr, cap, &inter_15, over ? lv_color_white() : TEXT, LV_TEXT_ALIGN_LEFT);
         text(hdr, chars, &inter_15, over ? lv_color_white() : TEXT, LV_TEXT_ALIGN_RIGHT);
         const int ntok = disk_row_count[row];
-        const int grid_rows = disk_compact ? (ntok + 1) / 2 : ntok;
         lv_obj_t *grid = lv_obj_create(c);
         lv_obj_remove_style_all(grid);
         lv_obj_remove_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_remove_flag(grid, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_size(grid, grid_w, grid_rows * LINE_H);
+        lv_obj_set_size(grid, grid_w, ntok * LINE_H);
         for (int j = 0; j < ntok; j++) {
             const int wi = disk_row_start[row] + j;
-            const int cx = disk_compact ? (j % 2) * (cell_w + COL_GAP) : 0;
-            const int cy = disk_compact ? (j / 2) * LINE_H : j * LINE_H;
-            const int cw = disk_compact ? cell_w : grid_w;
             // One label per cell carries the text for accessibility/tests,
             // while the custom draw paints the gray number, word and bubble.
             // Keeping one object per word avoids LVGL heap exhaustion on 24 words.
             lv_obj_t *cell = text(grid, disk_labels[wi], &mono_22, TEXT, LV_TEXT_ALIGN_LEFT);
             lv_obj_set_style_text_opa(cell, LV_OPA_TRANSP, 0);
             lv_label_set_long_mode(cell, LV_LABEL_LONG_CLIP);
-            lv_obj_set_pos(cell, cx, cy);
-            lv_obj_set_size(cell, cw, LINE_H);
+            lv_obj_set_pos(cell, 0, j * LINE_H);
+            lv_obj_set_size(cell, grid_w, LINE_H);
             lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
             lv_obj_add_event_cb(cell, disk_cell_draw_cb, LV_EVENT_DRAW_MAIN, (void *)(intptr_t)wi);
             lv_obj_add_event_cb(cell, disk_word_cb, LV_EVENT_CLICKED, (void *)(intptr_t)wi);

@@ -109,6 +109,20 @@ def test_linked_key_to_broadcastable_transaction(dev):
     result = verify_address(dev, two_of_three(SIGNER.key("84h/1h/0h")).address(5))   # same cosigners, another key of ours
     assert "Not from this seed" in result
 
+    # Addresses in Wallet options browses this multisig wallet's addresses.
+    dev.wait(200)
+    if dev.screen == "VERIFY_RESULT":   # Done can be swallowed while the result fades in
+        dev.tap("Done")
+    dev.wait_for(lambda: dev.screen == "WALLET", what="Wallet after Verify address")
+    dev.tap("Wallet options")
+    dev.tap("Addresses")
+    assert dev.screen == "ADDRESSES" and "Receive #0" in dev.texts() and "TESTNET" in dev.texts()
+    assert address_on_screen(dev) == wallet.address(0)
+    dev.cmd("tap %d 26" % (dev.screenshot().size[0] - 22))
+    dev.tap("Change")
+    assert "Change #0" in dev.texts()
+    assert address_on_screen(dev) == wallet.address(0, change=True)
+
 
 def test_connect_wallet_shows_either_key(dev):
     """Single-sig keys on Connect wallet, multisig keys on Multisig's Show my
@@ -329,6 +343,8 @@ def test_descriptor_goes_with_the_seed(dev):
     assert dev.screen == "PSBT_OVERVIEW"
     dev.back()
     dev.tap("Wallet options")
+    dev.scroll_down()
+    dev.wait(100)
     dev.scroll_down()
     dev.tap("Forget seed")
     dev.tap("Forget")

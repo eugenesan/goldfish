@@ -55,6 +55,8 @@ def set_network(dev, network):
         dev.tap("Switch")            # back on Wallet options, at the top
     else:
         dev.scroll_up()
+        dev.wait(100)
+        dev.scroll_up()
 
 
 def back_to(dev, screen, most=4):

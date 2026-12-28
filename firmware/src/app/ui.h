@@ -64,6 +64,7 @@ enum UiScreen {
     UI_WALLET_OPTIONS,
     UI_SCAN,             // a transaction to sign or an address to verify (or a descriptor)
     UI_EXPORT_XPUB,
+    UI_ADDRESSES,        // browse receive and change addresses
     UI_NETWORK,          // network for Connect wallet's key, from Wallet options
     UI_WIPE_CONFIRM,
     UI_PSBT_ERROR,

@@ -180,7 +180,11 @@ it has held still for 0.7 seconds, or 3 seconds after the tap for hands that
 can't. A second tap calls it off. A tap with a QR finder pattern in view is
 ignored, and one that comes into view calls it off too. A status
 (a QR that isn't a seed, a picture that failed) takes the shutter's place until
-the view moves. The device
+the view moves. On the Nexus target the tap captures one or two native frames (keeping the
+sharpest as the full 4:3 preview band, normally 1080x810) after a 150ms
+post-tap settle; words are found on its 540x405 half-size view and each strip
+is cut from that same frame, so moving after the tap no longer spoils later
+bands, and finder-only QR false positives do not disarm the shutter. The device
 then takes one picture and finds the words (`src/app/page_reader.cpp`: the paper's
 brightness, how dark the page's darkest strokes are (so a hard pencil or a thin pen
 still counts as ink, in a washed-out picture too), the photo's tilt, ruled and margin lines erased, the letter height (the median
@@ -190,8 +194,9 @@ cut apart (a blob twice a letter tall, and 1.7 times the letters beside it, cut 
 a thin neck between the rows), blobs of ink grouped into words, a row number joined to its word, the corners and edges of
 a card or page on a dark table (and the table itself, darker bands on it
 included) and a heading over the list (a printed card's
-"FINGERPRINT" label, a title) left out, reading order by columns then rows, a column starting where several words start: columns are left-aligned, so a long word under the next column, a word broken into pieces, printed row numbers that stick to some words and not others or stand apart from all of theirs, two words run together across a column, a title centred over the list and a fingerprint written above it move no word out of its slot), takes a second picture twice as sharp while you hold still (about
-a second) and cuts each word's strip from it, where the word really is in that
+"FINGERPRINT" label, a title) left out, reading order by columns then rows, a column starting where several words start: columns are left-aligned, so a long word under the next column, a word broken into pieces, printed row numbers that stick to some words and not others or stand apart from all of theirs, two words run together across a column, a title centred over the list and a fingerprint written above it move no word out of its slot), takes a second picture twice as sharp on the RP2350 board (the Nexus target
+renders it four times as sharp, 960x720 from its native 1080x1080 frame)
+while you hold still (about a second) and cuts each word's strip from it, where the word really is in that
 later frame: around each word it is slid against the first picture, up to 6
 preview pixels each way, and the best match wins (a hand moves between
 frames, and the camera's two sizes needn't line up exactly). The first

@@ -42,6 +42,12 @@ bool word_reader_holds(const void *lend);   // initialised with this loan
 // best word leads by WR_MIN_MARGIN; out is filled either way.
 bool word_reader_read(const uint8_t *strip, bool (*allowed)(int), WordResult *out);
 
+// Nexus page reader: like word_reader_read(), but when the first read is
+// borderline, try a 1.2x horizontally widened copy of the inked area and
+// accept only if it picks the same word with a clear margin.  Short written
+// prefixes (e.g. "DIVI") otherwise sit just under WR_MIN_MARGIN.
+bool word_reader_read_consensus(const uint8_t *strip, bool (*allowed)(int), WordResult *out);
+
 // The k (2..WR_TOPK) likeliest words for a strip, best first: their indexes
 // and scores (natural log, comparable within one strip). Returns how many.
 int word_reader_top(const uint8_t *strip, bool (*allowed)(int), int k, int *words, float *scores);

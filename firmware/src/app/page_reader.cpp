@@ -755,15 +755,22 @@ bool page_find(const uint8_t *gray, int w, int h, Page *page) {
             for (int c = 0; c < nc; c++)
                 if (cs[c] <= u + tol) pw.column = c;
             if (nc && pw.u0 > cs[pw.column] + tol && (pw.u0 + pw.u1) / 2 > cr[pw.column]) {
-                // a word after its number ("22.  CERTAIN") shares a row with a piece at the start
+                // a word after its number ("22.  CERTAIN") or the rest of a broken word shares
+                // a row with a piece at the start, close enough to join it; something far to
+                // the right that merely overlaps a row is table/noise, not part of the column
                 bool on_row = false;
                 for (int j = 0; j < page->n && !on_row; j++) {
                     const PageWord &q = page->words[j];
-                    on_row = j != i && q.u0 <= cs[pw.column] + tol && q.u0 >= cs[pw.column] - tol &&
-                             fminf(q.v1, pw.v1) - fmaxf(q.v0, pw.v0) > 0.4f * fminf(q.v1 - q.v0, pw.v1 - pw.v0);
+                    if (j == i || q.u0 > cs[pw.column] + tol || q.u0 < cs[pw.column] - tol) continue;
+                    if (fminf(q.v1, pw.v1) - fmaxf(q.v0, pw.v0) <= 0.4f * fminf(q.v1 - q.v0, pw.v1 - pw.v0)) continue;
+                    float gap = fmaxf(q.u0, pw.u0) - fminf(q.u1, pw.u1);
+                    if (gap <= 2 * mh) on_row = true;
                 }
                 if (!on_row) { pw.column = nc + i; pw.apart = true; }
             }
+            // Drop an isolated piece far beyond the last column: off the page/list,
+            // e.g. a scratch or table grain picked up as ink.
+            if (pw.apart && nc && pw.u0 > cr[nc - 1] + 2 * tol) continue;
             page->words[kept++] = pw;
         }
         page->n = kept;
@@ -1045,6 +1052,96 @@ bool page_find(const uint8_t *gray, int w, int h, Page *page) {
         page->n = no;
         secure_zero(out, sizeof(out));
     }
+    // Trim boxes to their word mass along the row: a lifted paper corner or
+    // shadow can join a word's box as a thin edge line at its side.  Keep the
+    // widest run of inked letter columns (small gaps between letters merged)
+    // so the word strip is not squeezed by the stray edge.
+    {
+        uint8_t *on = (uint8_t *)malloc(nu);
+        int *cc = (int *)malloc(sizeof(int) * (nu + 1));
+        if (on && cc && page->n) {
+            static float th[PAGE_MAX_WORDS];
+            for (int i = 0; i < page->n; i++) th[i] = page->words[i].v1 - page->words[i].v0;
+            qsort(th, page->n, sizeof(float), cmp_float);
+            float trim_mh = th[page->n / 2];
+            const int gap_tol = (int)(trim_mh + 0.5f) > 0 ? (int)(trim_mh + 0.5f) : 1;
+            int kept = 0;
+            for (int i = 0; i < page->n; i++) {
+                PageWord &pw = page->words[i];
+                if (pw.guessed) { page->words[kept++] = pw; continue; }
+                int u0 = (int)floorf(pw.u0 - umin), u1 = (int)ceilf(pw.u1 - umin) - 1;
+                int v0 = (int)floorf(pw.v0 - vmin), v1 = (int)ceilf(pw.v1 - vmin) - 1;
+                if (u0 < 0) u0 = 0;
+                if (v0 < 0) v0 = 0;
+                if (u1 >= nu) u1 = nu - 1;
+                if (v1 >= nv) v1 = nv - 1;
+                if (u1 - u0 < 6 || v1 - v0 < 3) { page->words[kept++] = pw; continue; }
+                int h = v1 - v0 + 1;
+                int min_col = h / 4;   // thin edge/shadow lines sit well below a letter's stroke
+                if (min_col < 1) min_col = 1;
+                for (int u = u0; u <= u1; u++) {
+                    int c = 0;
+                    for (int v = v0; v <= v1; v++) c += MAP_GET(u, v);
+                    on[u] = c >= min_col;
+                }
+                int best_a = -1, best_b = -1;
+                for (int u = u0; u <= u1;) {
+                    while (u <= u1 && !on[u]) u++;
+                    if (u > u1) break;
+                    int a = u;
+                    while (u <= u1) {
+                        if (on[u]) { u++; continue; }
+                        int z = u;
+                        while (z <= u1 && !on[z]) z++;
+                        if (z <= u1 && z - u <= gap_tol) { u = z; continue; }
+                        break;
+                    }
+                    int b = u - 1;
+                    if (b - a > best_b - best_a) { best_a = a; best_b = b; }
+                }
+                if (best_a >= 0 && best_b > best_a) {
+                    int min_row = (best_b - best_a + 1) / 16;
+                    if (min_row < 1) min_row = 1;
+                    int r0 = v0, r1 = v1;
+                    while (r0 <= r1) {
+                        int c = 0;
+                        for (int u = best_a; u <= best_b; u++) c += MAP_GET(u, r0);
+                        if (c >= min_row) break;
+                        r0++;
+                    }
+                    while (r1 >= r0) {
+                        int c = 0;
+                        for (int u = best_a; u <= best_b; u++) c += MAP_GET(u, r1);
+                        if (c >= min_row) break;
+                        r1--;
+                    }
+                    if (r0 <= r1) {
+                        pw.u0 = best_a + umin;
+                        pw.u1 = best_b + 1 + umin;
+                        pw.v0 = r0 + vmin;
+                        pw.v1 = r1 + 1 + vmin;
+                        int inked = 0;
+                        for (int v = r0; v <= r1; v++) {
+                            int c = 0;
+                            for (int u = best_a; u <= best_b; u++) c += MAP_GET(u, v);
+                            if (c >= min_row) inked++;
+                        }
+#ifdef GOLDFISH_NEXUS_TARGET
+                        int cw = best_b - best_a + 1, ch = r1 - r0 + 1;
+                        // a wide, very short piece (edge/shadow line) is not a word
+                        if (cw > 2 * ch && (ch < 0.7f * trim_mh || inked * 2 < ch)) continue;
+#else
+                        (void)inked;
+#endif
+                    }
+                }
+                page->words[kept++] = pw;
+            }
+            page->n = kept;
+        }
+        free(on);
+        free(cc);
+    }
     ok = true;
 
 done:
@@ -1130,6 +1227,19 @@ int page_strip_band(const uint8_t *band, int y0, int rows, int zoom, int dx, int
     for (; med < 255 && (seen += shade_hist[med]) <= n / 2; med++) {}
     for (int oy = 0; oy < WR_H; oy++)
         for (int ox = sw; ox < WR_W; ox++) strip[oy * WR_W + ox] = uint8_t(med);
+#ifdef GOLDFISH_NEXUS_TARGET
+    // Clear padding outside the word's own vertical box (keeping one output
+    // row of slack): a close row above/below must not bleed into this strip.
+    {
+        const PageWord &pw = page->words[i];
+        float wv0 = pw.v0 * zoom, wv1 = pw.v1 * zoom;
+        for (int oy = 0; oy < WR_H; oy++) {
+            float v = g.v0 + (oy + 0.5f) * g.scale;
+            if (v < wv0 - g.scale || v > wv1 + g.scale)
+                for (int ox = 0; ox < sw; ox++) strip[oy * WR_W + ox] = uint8_t(med);
+        }
+    }
+#endif
     secure_zero(shade_hist, sizeof(shade_hist));
     return sw;
 }

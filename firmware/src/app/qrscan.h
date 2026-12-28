@@ -29,7 +29,7 @@ int qrscan_finders();
 bool qrscan_outline(int xy[8]);
 void qrscan_free();
 #ifdef GOLDFISH_NEXUS_TARGET
-// Nexus native preview: present the latest sensor-orientation square
+// Native preview: present the latest sensor-orientation square
 // frame straight into the framebuffer preview rect (kern-style direct
 // blit, integrated with the LVGL flush so LVGL overlays stay visible).
 // rects are flat logical x,y,w,h overlay rects restored over the picture.
@@ -39,6 +39,9 @@ void platform_camera_preview_active(bool active);
 void platform_camera_preview_overlays(const int *rects, int nrects);
 bool platform_camera_preview_present(const uint8_t *frame, int width,
                                      int height);
+// True while camd's autofocus sweep is running (its lens moves make the
+// preview change, and AE must hold still so it doesn't abort the sweep).
+bool platform_camera_sweeping();
 #endif
 
 // Platform hook: return the latest grayscale frame, or nullptr if none is ready.
@@ -59,11 +62,18 @@ void platform_camera_stop();
 //   the app may write over *room bytes from it (at least width x height:
 //   reading a page keeps its strips there).
 // - platform_camera_band: rows [y0, y0 + rows) of a fresh picture of the
-//   still's view CAM_ZOOM times as large (width * CAM_ZOOM wide), into buf: the board can't hold
-//   all of it, so the words' strips are cut band by band. Works after
-//   platform_camera_stop (it wakes the camera; stop it again after). False
-//   if no picture came.
+//   still's view CAM_ZOOM times as large (width * CAM_ZOOM wide), into buf:
+//   the board can't hold all of it, so the words' strips are cut band by band.
+//   Works after platform_camera_stop (it wakes the camera; stop it again
+//   after). False if no picture came.  The Nexus target renders bands from
+//   its full 1080x1080 frame at 4x (960x720): 24-word pages have only ~9 px
+//   word height in the 240x180 still, and the 4x band keeps the strip
+//   source sharp without changing the board's 2x contract.
+#ifdef GOLDFISH_NEXUS_TARGET
+#define CAM_ZOOM 4
+#else
 #define CAM_ZOOM 2
+#endif
 uint8_t *platform_camera_still(int *width, int *height, size_t *room);
 bool platform_camera_band(int y0, int rows, uint8_t *buf);
 void platform_camera_still_free();
@@ -92,9 +102,21 @@ bool platform_battery_state(int *percent, bool *charging);
 // synchronously by the power-off page for its warning).
 bool platform_charger_connected();
 // Platform hook: in light too dim for one frame (the board, at its highest
-// gain), make the still the mean of several, waited for (up to ~0.4s: call
-// it from a timer, not a tap, with the user told to hold still). True if it
-// did: then the bands would be as noisy as one frame, and the app cuts the
-// strips from the still instead. False in sim and web, unless SIM_DIM is set
-// (to test that path).
+// gain; the Nexus at high analog gain too), make the still the mean of
+// several, waited for (up to ~0.9s on the Nexus, ~0.4s on the board: call it
+// from a timer, not a tap, with the user told to hold still). True if it did:
+// then the bands would be as noisy as one frame, and the app cuts the strips
+// from the still instead. False in sim and web, unless SIM_DIM is set (to
+// test that path).
 bool platform_camera_still_average();
+
+#ifdef GOLDFISH_NEXUS_TARGET
+// Nexus single-frame page capture: burst-capture a few native frames, keep
+// the sharpest one rendered as the full-resolution 4:3 viewfinder band (the
+// same view the preview showed, normally 1080x810), and keep it until
+// platform_camera_page_frame_free() or platform_camera_stop() scrubs it.
+// Compared with still+band on the RAM-limited board this is one frozen frame:
+// boxes and strips share its coordinate system, with no later hand movement.
+uint8_t *platform_camera_page_frame(int *width, int *height, size_t *room);
+void platform_camera_page_frame_free();
+#endif

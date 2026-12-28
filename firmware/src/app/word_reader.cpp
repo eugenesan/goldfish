@@ -522,3 +522,51 @@ bool word_reader_read(const uint8_t *strip, bool (*allowed)(int), WordResult *ou
     secure_zero(logp, sizeof(float) * WR_T * WR_C);
     return out->word >= 0 && out->margin >= WR_MIN_MARGIN;
 }
+
+bool word_reader_read_consensus(const uint8_t *strip, bool (*allowed)(int), WordResult *out) {
+    if (word_reader_read(strip, allowed, out)) return true;
+    // Only rescue a plausible runner-up (not a blank/unknown strip), and only
+    // if a different horizontal scale independently chooses the same word.
+    if (!buf_a || out->word < 0 || out->margin < 2.0f) return false;
+    uint16_t hist[256] = {};
+    for (int i = 0; i < WR_H * WR_W; i++) hist[strip[i]]++;
+    int med = 0, seen = 0;
+    for (; med < 255 && (seen += hist[med]) <= WR_H * WR_W / 2; med++) {}
+    uint8_t *alt = (uint8_t *)malloc(WR_H * WR_W);
+    if (!alt) return false;
+    memset(alt, med, WR_H * WR_W);
+    const int thr = med - 20;
+    int right = -1;
+    for (int x = WR_W - 1; x >= 0 && right < 0; x--)
+        for (int y = 0; y < WR_H; y++)
+            if (strip[y * WR_W + x] < thr) { right = x; break; }
+    bool ok = false;
+    if (right >= 8) {
+        int cropw = right + 1;
+        int nw = (cropw * 12 + 5) / 10;   // 1.2x wider ink region
+        if (nw > WR_W) nw = WR_W;
+        if (nw > cropw + 2) {
+            for (int y = 0; y < WR_H; y++) {
+                const uint8_t *src = strip + y * WR_W;
+                uint8_t *dst = alt + y * WR_W;
+                for (int x = 0; x < nw; x++) {
+                    float sx = (x + 0.5f) * cropw / nw - 0.5f;
+                    if (sx < 0) sx = 0;
+                    if (sx > cropw - 1.001f) sx = cropw - 1.001f;
+                    int ix = (int)sx;
+                    float f = sx - ix;
+                    float v = src[ix] * (1 - f) + src[ix + 1] * f;
+                    dst[x] = (uint8_t)(v + 0.5f);
+                }
+            }
+            WordResult r2;
+            if (word_reader_read(alt, allowed, &r2) && r2.word == out->word) {
+                *out = r2;
+                ok = true;
+            }
+        }
+    }
+    secure_zero(alt, WR_H * WR_W);
+    free(alt);
+    return ok;
+}

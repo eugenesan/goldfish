@@ -688,13 +688,36 @@ static int out_index;
 // still. A second tap disarms. A QR never starts it (a tap is ignored while
 // a finder pattern is seen, and one seen disarms), but a blurry one can look
 // like words: Words found offers Retake.
+#ifdef GOLDFISH_NEXUS_TARGET
+// Nexus captures one full-resolution frame and picks the sharpest of a short
+// burst, so it needs only a short settle after the tap; movement no longer
+// cancels the capture or makes the user chase "Hold still".
+#define ARM_STEADY_MS 150
+#define ARM_MAX_MS 150
+#else
 #define ARM_STEADY_MS 700
 #define ARM_MAX_MS 3000
-#define STEADY_DIFF 6       // mean change per pixel between frames (of 255) that counts as moving
+#endif
+#define STEADY_DIFF 6       // mean block change + strongly changed blocks that counts as moving
+#ifdef GOLDFISH_NEXUS_TARGET
+#define SHUTTER_HOLD_TIP "Taking picture"
+#else
+#define SHUTTER_HOLD_TIP "Hold still"
+#endif
 static uint8_t steady_ref[(PREV_W / 4) * (PREV_H / 4)];   // the last preview, small: a picture of the seed, wiped by scan_stop
+static uint8_t steady_cur[(PREV_W / 4) * (PREV_H / 4)];
+static int steady_ref_mean;
 static bool steady_have;
 static bool armed;
 static uint32_t armed_at, steady_since;
+static bool hold_tip_focusing;
+static bool camera_sweeping() {
+#ifdef GOLDFISH_NEXUS_TARGET
+    return platform_camera_sweeping();
+#else
+    return false;
+#endif
+}
 
 #ifdef GOLDFISH_NEXUS_TARGET
 // Background QR decode worker (kern-style): the UI thread presents camera
@@ -929,6 +952,7 @@ static void scan_stop(bool camera_off = true) {
     memset(preview_buf, 0, sizeof(preview_buf));
     memset(steady_ref, 0, sizeof(steady_ref));
     steady_have = false;
+    hold_tip_focusing = false;
     armed = false;
 }
 
@@ -1137,20 +1161,58 @@ static void shutter_show(const char *tip) {
 
 // The preview's mean change per pixel since the last frame (also one with a
 // QR, so the first frame after it counts as a move); -1 on the first frame.
+// Use a 4x4 block average and remove each frame's overall brightness: sensor
+// grain and exposure settling then don't read as hand movement, while a moved
+// page still does.
 static int steady_step() {
-    int diff = 0, k = 0;
-    for (int y = 0; y < PREV_H; y += 4)
-        for (int x = 0; x < PREV_W; x += 4, k++) {
-            uint8_t v = preview_buf[y * PREV_W + x];
-            diff += abs(v - steady_ref[k]);
-            steady_ref[k] = v;
+    int k = 0, sum = 0;
+    for (int by = 0; by < PREV_H; by += 4) {
+        for (int bx = 0; bx < PREV_W; bx += 4, k++) {
+            unsigned s = 0;
+            for (int y = by; y < by + 4; y++) {
+                const uint8_t *row = preview_buf + y * PREV_W;
+                for (int x = bx; x < bx + 4; x++) s += row[x];
+            }
+            uint8_t v = uint8_t((s + 8) / 16);
+            steady_cur[k] = v;
+            sum += v;
         }
-    if (!steady_have) { steady_have = true; return -1; }
-    return diff / k;
+    }
+    int mean = sum / k;
+    if (!steady_have) {
+        memcpy(steady_ref, steady_cur, (size_t)k);
+        steady_ref_mean = mean;
+        steady_have = true;
+        return -1;
+    }
+    int diff = 0, changed = 0;
+    for (int i = 0; i < k; i++) {
+        int d = abs((int(steady_cur[i]) - mean) - (int(steady_ref[i]) - steady_ref_mean));
+        diff += d;
+        if (d > 12) changed++;
+    }
+    memcpy(steady_ref, steady_cur, (size_t)k);
+    steady_ref_mean = mean;
+    // A fraction of changed blocks (not a raw count) so sensor grain on the
+    // 60x45 grid can't look like movement; a shifted page still changes most.
+    return diff / k + changed * 100 / k;
+}
+
+// On the Nexus target, QR decoding runs continuously in the background; a
+// real QR payload is handled when decoded.  Finder-pattern-only detections
+// (quirc can see false finders in dense handwriting) must not throw away a
+// written-page shutter tap.
+static bool shutter_blocked_by_qr() {
+#ifdef GOLDFISH_NEXUS_TARGET
+    return false;
+#else
+    return scan_finders_now() != 0;
+#endif
 }
 
 static void disarm() {
     armed = false;
+    hold_tip_focusing = false;
     lv_arc_set_value(shutter_ring, 0);
     shutter_show(nullptr);
 }
@@ -1159,10 +1221,11 @@ static void disarm() {
 void ui_shutter() {
     if (ui_current() != UI_SCAN_SEED || !scan_timer || cam_err) return;
     if (armed) { disarm(); return; }
-    if (scan_finders_now()) return;
+    if (shutter_blocked_by_qr()) return;
     armed = true;
     armed_at = steady_since = lv_tick_get();
-    shutter_show("Hold still");
+    hold_tip_focusing = camera_sweeping();
+    shutter_show(hold_tip_focusing ? "Focusing" : SHUTTER_HOLD_TIP);
 }
 
 // A camera frame on Scan seed with no QR read. Armed: moving starts the
@@ -1171,11 +1234,26 @@ void ui_shutter() {
 static void view_watch() {
     bool moved = steady_step() > STEADY_DIFF;
     if (armed) {
-        if (scan_finders_now()) disarm();
-        else if (moved) steady_since = lv_tick_get();
+        if (shutter_blocked_by_qr()) disarm();
+        else if (camera_sweeping()) {
+            // Focus can take a few seconds; don't hold the steady ring, but
+            // don't reset the tap's overall timeout (previous code reset
+            // armed_at every frame and could stay in Focusing forever).
+            steady_since = lv_tick_get();
+            if (!hold_tip_focusing) {
+                hold_tip_focusing = true;
+                lv_label_set_text(lv_obj_get_child(hold_tip, 0), "Focusing");
+            }
+        } else {
+            if (hold_tip_focusing) {
+                hold_tip_focusing = false;
+                lv_label_set_text(lv_obj_get_child(hold_tip, 0), SHUTTER_HOLD_TIP);
+            }
+            if (moved) steady_since = lv_tick_get();
+        }
         return;
     }
-    if (!moved || scan_finders_now()) return;
+    if (!moved || shutter_blocked_by_qr()) return;
     if (lv_obj_has_flag(shutter, LV_OBJ_FLAG_HIDDEN) || !lv_obj_has_flag(hold_tip, LV_OBJ_FLAG_HIDDEN)) shutter_show(nullptr);
 }
 
@@ -1183,8 +1261,12 @@ static void view_watch() {
 // any, has been looked at: the ring, from how long the view has held still,
 // and the picture once it is full.
 static void armed_tick() {
-    uint32_t held = lv_tick_elaps(steady_since);
-    bool take = held >= ARM_STEADY_MS || lv_tick_elaps(armed_at) >= ARM_MAX_MS;
+    if (st_frames == 0) { lv_arc_set_value(shutter_ring, 0); return; }   // camera not up yet
+    const uint32_t elapsed = lv_tick_elaps(armed_at);
+    const bool sweeping = camera_sweeping();
+    if (sweeping && elapsed < ARM_MAX_MS + 2000) { lv_arc_set_value(shutter_ring, 0); return; }
+    const uint32_t held = lv_tick_elaps(steady_since);
+    const bool take = held >= ARM_STEADY_MS || elapsed >= (sweeping ? ARM_MAX_MS + 2000 : ARM_MAX_MS);
     lv_arc_set_value(shutter_ring, take ? 100 : int(held * 100 / ARM_STEADY_MS));
     if (take) ui_page_read();   // its status disarms, a picture or none
 }
@@ -1224,17 +1306,43 @@ static void scan_tick_target() {
      * displayed picture is the full-resolution frame. */
     bool native = platform_camera_preview_present(frame, w, h);
     {
+        // Small 4x4 area average for steady detection (the displayed preview
+        // is the full native frame). Point sampling aliased sensor grain into
+        // large frame-to-frame block changes, so "Hold still" never settled.
+        const int iw = w >= 4 ? 4 : w, ih = h >= 4 ? 4 : h;
         int xoff[PREV_W];
-        for (int x = 0; x < PREV_W; x++) xoff[x] = x * w / PREV_W;
+        for (int x = 0; x < PREV_W; x++) {
+            int sx = x * w / PREV_W - iw / 2;
+            if (sx < 0) sx = 0;
+            if (sx + iw > w) sx = w - iw;
+            xoff[x] = sx * iw;
+        }
         for (int y = 0; y < PREV_H; y++) {
-            const uint8_t *row = frame + size_t(y * h / PREV_H) * w;
+            int sy = y * h / PREV_H - ih / 2;
+            if (sy < 0) sy = 0;
+            if (sy + ih > h) sy = h - ih;
+            const uint8_t *rows[4];
+            for (int k = 0; k < ih; k++) rows[k] = frame + size_t(sy + k) * w;
             uint8_t *o = preview_buf + y * PREV_W;
-            for (int x = 0; x < PREV_W; x++) o[x] = row[xoff[x]];
+            for (int x = 0; x < PREV_W; x++) {
+                const int sx = xoff[x] / iw;
+                unsigned sum = 0;
+                for (int k = 0; k < ih; k++) {
+                    const uint8_t *p = rows[k] + sx;
+                    for (int j = 0; j < iw; j++) sum += p[j];
+                }
+                o[x] = uint8_t(sum / (unsigned)(iw * ih));
+            }
         }
     }
     (void)native;
     lv_obj_invalidate(preview_img);   // triggers the flush that blits the native frame
     st_frames++;
+    if (st_frames == 1 && armed) {     // tapped before the first frame: count from now
+        armed_at = steady_since = lv_tick_get();
+        hold_tip_focusing = camera_sweeping();
+        if (hold_tip_focusing) lv_label_set_text(lv_obj_get_child(hold_tip, 0), "Focusing");
+    }
 
     bool queued = false;
     bool found = false;
@@ -2447,15 +2555,48 @@ static char disk_labels[24][24];         // displayed "NN word" label text, wipe
 // the backup. The strips are kept in the still's memory until the list is
 // done, to show each word's own picture; they and the words are wiped by
 // page_flow_wipe().
+// Smooth the captured photo into the 240x180 preview shown on Words found,
+// with a box average over each destination pixel's source area.  Point
+// sampling a 1080-wide frame turns sensor grain into heavy visible noise.
+static void page_preview_from(const uint8_t *src, int sw, int sh) {
+    for (int y = 0; y < PREV_H; y++) {
+        int sy0 = y * sh / PREV_H, sy1 = (y + 1) * sh / PREV_H;
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        if (sy1 > sh) sy1 = sh;
+        for (int x = 0; x < PREV_W; x++) {
+            int sx0 = x * sw / PREV_W, sx1 = (x + 1) * sw / PREV_W;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            if (sx1 > sw) sx1 = sw;
+            unsigned sum = 0;
+            int n = 0;
+            for (int sy = sy0; sy < sy1; sy++) {
+                const uint8_t *row = src + (size_t)sy * sw;
+                for (int sx = sx0; sx < sx1; sx++) sum += row[sx];
+                n += sx1 - sx0;
+            }
+            preview_buf[y * PREV_W + x] = (uint8_t)(sum / (unsigned)n);
+        }
+    }
+    // Note: do not blur further here.  At 240x180 a word is only ~10 pixels
+    // tall, and even a 3x3 pass washes the handwriting out when enlarged 4.5x.
+}
+
 struct PageCand { int16_t word; bool ok, cut; uint8_t piece; int16_t y0, y1; };
 // word -1: unknown; piece -1: no picture; guess: an unknown word's best reading,
 // not sure enough to fill in (often right in poor light), -1 if none
 struct Slot { int16_t word; int16_t piece; bool typed; int16_t guess = -1; };
 #define MAX_SLOTS 48
 static Page page;
-static uint8_t *page_still;   // the still, then the strips' store (page_room bytes)
-static int page_w, page_h;
+static uint8_t *page_still;   // board/sim: still + strip store; target: full-resolution captured frame
+static int page_w, page_h;    // detector coordinates (same as page_still on board/sim; half the target frame)
 static size_t page_room;
+static uint8_t *page_src;     // target: full-resolution frame (points at page_still); null on board/sim
+static int page_src_w, page_src_h;
+static uint8_t *page_view;    // target: downscaled detector copy
+static size_t page_view_size;
+static bool page_hi;          // target single-frame high-resolution path
+static uint8_t *page_strip_store;   // target: strips kept separately while the frame is used to cut them
+static size_t page_strip_cap;
 // A word's strip in the store: its first sw columns (the word), the rest paper of shade med.
 struct StoredStrip { uint32_t off; uint8_t sw, med; };   // sw 0: the store was full
 static StoredStrip stored[PAGE_MAX_WORDS];
@@ -2510,9 +2651,25 @@ static void page_flow_wipe() {
     page_averaged = false;
     if (band_buf) { secure_zero(band_buf, (size_t)band_rows * page_w * CAM_ZOOM); free(band_buf); }
     band_buf = nullptr;
-    if (page_still) { platform_camera_stop(); platform_camera_still_free(); }
+    if (page_view) { secure_zero(page_view, page_view_size); free(page_view); }
+    page_view = nullptr;
+    page_view_size = 0;
+    if (page_strip_store) { secure_zero(page_strip_store, page_strip_cap); free(page_strip_store); }
+    page_strip_store = nullptr;
+    page_strip_cap = 0;
+    if (page_still) {
+        platform_camera_stop();
+#ifdef GOLDFISH_NEXUS_TARGET
+        if (page_hi) platform_camera_page_frame_free();
+        else platform_camera_still_free();
+#else
+        platform_camera_still_free();
+#endif
+    }
     secure_zero(preview_buf, sizeof(preview_buf));   // Words found's copy of the photo
     page_still = nullptr;
+    page_src = nullptr;
+    page_hi = false;
     secure_zero(stored, sizeof(stored));
     store_used = 0;
     word_reader_free();
@@ -3485,8 +3642,20 @@ static lv_obj_t *page_boxes[PAGE_MAX_WORDS];
 
 bool ui_page_read() {
     int w, h;
+#ifdef GOLDFISH_NEXUS_TARGET
+    uint8_t *g = platform_camera_page_frame(&w, &h, &page_room);
+#else
     uint8_t *g = platform_camera_still(&w, &h, &page_room);
-    if (!g) { scan_status("No picture yet", "Hold still and try again", AMBER); return false; }
+#endif
+    if (!g) {
+        // Leave the wait disarmed even though its shutter stays hidden under
+        // the status, or the next tap would disarm instead of taking a photo.
+        armed = false;
+        hold_tip_focusing = false;
+        lv_arc_set_value(shutter_ring, 0);
+        scan_status("No picture yet", "Hold still and try again", AMBER);
+        return false;
+    }
     // The camera stays on for the sharper bands, and this screen stays up with the
     // preview frozen until Words found: about a second, the user holding still.
     if (scan_timer) { lv_timer_delete(scan_timer); scan_timer = nullptr; }
@@ -3497,7 +3666,16 @@ bool ui_page_read() {
 #endif
     qrscan_free();   // the QR scanner's buffers: the sharp picture and the reader need the RAM
     qr_w = qr_h = 0;
-    page_still = g; page_w = w; page_h = h;
+    page_still = g;
+#ifdef GOLDFISH_NEXUS_TARGET
+    page_hi = true;
+    page_src = g; page_src_w = w; page_src_h = h;
+    page_w = w / 2; page_h = h / 2;   // 1080x810 -> detector 540x405 (zoom 2)
+#else
+    page_hi = false;
+    page_src = nullptr; page_src_w = w; page_src_h = h;
+    page_w = w; page_h = h;
+#endif
     ncands = 0;
     read_i = 0;
     lv_obj_t *taken = lv_obj_create(lv_obj_get_screen(preview_img));   // Scan seed, even mid fade-in
@@ -3509,7 +3687,11 @@ bool ui_page_read() {
     lv_obj_set_style_bg_opa(taken, LV_OPA_40, 0);
     lv_obj_set_style_border_color(taken, ACCENT, 0);
     lv_obj_set_style_border_width(taken, 2, 0);
-    scan_status("Hold still", "Taking the picture" "\xE2\x80\xA6", TEXT);
+#ifdef GOLDFISH_NEXUS_TARGET
+    scan_status("Taking picture", "One moment", TEXT);
+#else
+    scan_status("Taking picture", "Hold still until done", TEXT);
+#endif
     lv_refr_now(nullptr);   // before the first slow step, or the tap seems to do nothing
     page_step = PAGE_FIND;   // finding the words is the timer's first step, not this tap's:
                              // slow work inside a tap leaves LVGL waiting for a release, and it ate the next tap
@@ -3520,20 +3702,27 @@ bool ui_page_read() {
 
 // The words on the page, as candidates to read. False if there are none.
 static bool page_find_words() {
-    if (page_find(page_still, page_w, page_h, &page)) {
+    const uint8_t *find_img = page_hi ? page_view : page_still;
+    if (page_find(find_img, page_w, page_h, &page)) {
         // Rows the page reader only guessed (a gap in a column) count only if
         // words are missing: a complete page gets no extra "?" rows.
         // Unsure pieces (often strays) are read but not counted.
-        int found = 0;
-        for (int i = 0; i < page.n; i++) found += !page.words[i].guessed && !page.words[i].unsure;
+        int found = 0, present = 0;
+        for (int i = 0; i < page.n; i++) {
+            present += !page.words[i].guessed;
+            found += !page.words[i].guessed && !page.words[i].unsure;
+        }
         if (found > PAGE_CROWDED) { page_crowded = true; return false; }
         // nothing typed yet: 12 or 24 words, from how many are on the page
         // (strays and a few unfound words either way)
         if (!word_n) new_words = found > 16 ? 24 : 12;
+        // A guessed gap is only a missing word if the page has fewer pieces
+        // than words; an unsure piece (e.g. the short word CRY) already fills
+        // its slot and must not get a second empty box below it.
         for (int i = 0; i < page.n && ncands < PAGE_MAX_WORDS; i++)
-            if (!page.words[i].guessed || word_n + found < new_words) {
-                int y0, y1;
-                page_strip_rows(&page, i, CAM_ZOOM, PAGE_SHIFT * CAM_ZOOM, &y0, &y1);   // room to look for where it moved
+            if (!page.words[i].guessed || word_n + present < new_words) {
+                int y0 = 0, y1 = 0;
+                if (!page_hi) page_strip_rows(&page, i, CAM_ZOOM, PAGE_SHIFT * CAM_ZOOM, &y0, &y1);   // room to look for where it moved
                 cands[ncands++] = {-1, false, false, uint8_t(i), int16_t(y0), int16_t(y1)};
             }
     }
@@ -3551,20 +3740,30 @@ static bool page_band_alloc() {
     return band_buf != nullptr;
 }
 
-// A strip, cut into page_strip_buf, into the store (the still's memory: the
-// still itself isn't needed once the words are found).
+// A strip, cut into page_strip_buf, into the store. On the board/sim the
+// still's memory is the store (the still itself isn't needed once the words
+// are found); on the target the full frame is still needed to cut every strip,
+// so strips live in their own allocation.
+static uint8_t *page_store_base(size_t *cap) {
+    if (page_hi) { *cap = page_strip_cap; return page_strip_store; }
+    *cap = page_room;
+    return page_still;
+}
+
 static void page_store(int piece, int sw) {
-    size_t n = (size_t)WR_H * sw;
-    if (store_used + n > page_room) { stored[piece] = {0, 0, 0}; return; }
+    size_t n = (size_t)WR_H * sw, cap = 0;
+    uint8_t *base = page_store_base(&cap);
+    if (!base || store_used + n > cap) { stored[piece] = {0, 0, 0}; return; }
     stored[piece] = {uint32_t(store_used), uint8_t(sw), page_strip_buf[WR_W - 1]};
-    for (int y = 0; y < WR_H; y++) memcpy(page_still + store_used + y * sw, page_strip_buf + y * WR_W, sw);
+    for (int y = 0; y < WR_H; y++) memcpy(base + store_used + y * sw, page_strip_buf + y * WR_W, sw);
     store_used += n;
 }
 
 static void page_restore(int piece) {
     const StoredStrip &st = stored[piece];
+    uint8_t *base = page_hi ? page_strip_store : page_still;
     for (int y = 0; y < WR_H; y++) {
-        memcpy(page_strip_buf + y * WR_W, page_still + st.off + y * st.sw, st.sw);
+        if (base && st.sw) memcpy(page_strip_buf + y * WR_W, base + st.off + y * st.sw, st.sw);
         memset(page_strip_buf + y * WR_W + st.sw, st.sw ? st.med : 230, WR_W - st.sw);
     }
 }
@@ -3611,6 +3810,23 @@ static bool page_band() {
     }
     return true;
 }
+
+#ifdef GOLDFISH_NEXUS_TARGET
+// Target single-frame path: every strip comes straight from the one captured
+// full-resolution frame at an exact integer scale over the detector view
+// (1080x810 over 540x405 -> zoom 2). No later camera frame, no motion shift.
+static void page_cut_source() {
+    int zoom = page_w ? page_src_w / page_w : 1;
+    for (int i = 0; i < ncands; i++) {
+        PageCand &c = cands[i];
+        if (c.cut) continue;
+        int sw = page_strip_band(page_src, 0, page_src_h, zoom, 0, 0, &page, c.piece, page_strip_buf);
+        page_store(c.piece, sw);
+        c.cut = true;
+        if (!page.words[c.piece].guessed) lv_obj_set_style_border_color(page_boxes[i], ACCENT, 0);
+    }
+}
+#endif
 
 
 
@@ -3753,16 +3969,53 @@ static void page_oom(const char *what) {
 // it to the list (a word can take a second on the board).
 static void page_tick(lv_timer_t *t) {
     if (page_step == PAGE_FIND) {
-        // dim light: more frames into the still, here and not in the tap that
-        // took it (slow work there ate the next tap), under "Hold still"
-        page_averaged = platform_camera_still_average();
+#ifdef GOLDFISH_NEXUS_TARGET
+        if (page_hi) {
+            page_averaged = false;
+            // Detector view at half the native frame: enough detail for boxes
+            // (24-word pages get ~18 px word height instead of ~9) while the
+            // full frame stays untouched for cutting strips at zoom 2.
+            page_view_size = (size_t)page_w * page_h;
+            page_view = (uint8_t *)malloc(page_view_size);
+            if (!page_view) { page_oom("Words"); return; }
+            for (int y = 0; y < page_h; y++)
+                for (int x = 0; x < page_w; x++) {
+                    const uint8_t *a = page_src + (size_t)(2 * y) * page_src_w + 2 * x;
+                    const uint8_t *b = a + page_src_w;
+                    page_view[y * page_w + x] = uint8_t((a[0] + a[1] + b[0] + b[1] + 2) >> 2);
+                }
+        } else
+#endif
+        {
+            // dim light: more frames into the still, here and not in the tap that
+            // took it (slow work there ate the next tap), under "Hold still"
+            page_averaged = platform_camera_still_average();
+        }
         // Words found shows the photo as the preview did; kept in preview_buf
         // (idle now), as the still's memory becomes the strips' store.
-        for (int y = 0; y < PREV_H; y++)
-            for (int x = 0; x < PREV_W; x++)
-                preview_buf[y * PREV_W + x] = page_still[(y * page_h / PREV_H) * page_w + x * page_w / PREV_W];
+        {
+            const uint8_t *pv = page_hi ? page_src : page_still;
+            int pw = page_hi ? page_src_w : page_w, ph = page_hi ? page_src_h : page_h;
+            page_preview_from(pv, pw, ph);
+        }
         lv_obj_invalidate(preview_img);   // the still, frozen on Scan seed
-        if (page_find_words()) {
+        bool found = page_find_words();
+#ifdef GOLDFISH_NEXUS_TARGET
+        if (page_hi && page_view) {
+            secure_zero(page_view, page_view_size);
+            free(page_view);
+            page_view = nullptr;
+            page_view_size = 0;
+        }
+#endif
+        if (found) {
+            if (page_hi) {
+                // Every candidate gets at most a full WR_W strip; the exact
+                // widths are counted as they are cut.
+                page_strip_cap = (size_t)ncands * WR_H * WR_W;
+                page_strip_store = page_strip_cap ? (uint8_t *)malloc(page_strip_cap) : nullptr;
+                if (page_strip_cap && !page_strip_store) { page_oom("Words"); return; }
+            }
             page_step = PAGE_BANDS;   // the sharp picture right away, while the user holds still
             for (int i = 0; i < ncands; i++) {
                 page_boxes[i] = word_box(lv_obj_get_screen(preview_img), i);
@@ -3777,6 +4030,18 @@ static void page_tick(lv_timer_t *t) {
         return;
     }
     if (page_step == PAGE_BANDS) {
+#ifdef GOLDFISH_NEXUS_TARGET
+        if (page_hi) {
+            page_cut_source();
+            platform_camera_stop();
+            platform_camera_page_frame_free();
+            page_still = nullptr;
+            page_src = nullptr;
+            page_step = PAGE_READ;
+            ui_goto(UI_PAGE_FOUND);
+            return;
+        }
+#endif
         if (!band_buf && !page_band_alloc()) { page_oom("Camera"); return; }
         if (!page_band()) {   // Words found says why, over the photo (Scan seed has no room for it)
             const char *err = platform_camera_error();
@@ -3810,7 +4075,11 @@ static void page_tick(lv_timer_t *t) {
         // preview_image() took the reader's memory back: say so, not a list of unread words
         if (!word_reader_holds(preview_buf)) { page_fail("Reading stopped", "Hold still and try again"); return; }
         WordResult r;
+#ifdef GOLDFISH_NEXUS_TARGET
+        cands[read_i].ok = word_reader_read_consensus(page_strip_buf, nullptr, &r);
+#else
         cands[read_i].ok = word_reader_read(page_strip_buf, nullptr, &r);
+#endif
         cands[read_i].word = int16_t(r.word);
         page_list_add(read_i + 1, cands[read_i].ok, r.word);
         read_i++;
@@ -8139,7 +8408,7 @@ void ui_screensaver(bool open) {
 
 static bool scan_camera_page() {
     return current == UI_SCAN_SEED || current == UI_SCAN || current == UI_BACKUP_SCAN ||
-           current == UI_PAGE_READING;
+           current == UI_PAGE_FOUND || current == UI_PAGE_READING;
 }
 
 // Screensaver time on a camera page: close the camera page at once (this
@@ -8147,7 +8416,7 @@ static bool scan_camera_page() {
 // on Home/Wallet destinations.  This bounds total camera power instead of
 // streaming until the 5-minute session timeout.
 static void close_camera_for_saver() {
-    if ((current == UI_SCAN_SEED || current == UI_PAGE_READING) && page_timer) {
+    if ((current == UI_SCAN_SEED || current == UI_PAGE_READING || current == UI_PAGE_FOUND) && (page_timer || page_still)) {
         page_flow_wipe();
         ui_goto(UI_HOME);
     } else if (current == UI_SCAN_SEED || current == UI_SCAN || current == UI_BACKUP_SCAN) {

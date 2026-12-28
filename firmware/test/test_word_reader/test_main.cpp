@@ -42,6 +42,21 @@ static void test_words_match() {
     }
 }
 
+// Consensus stretch leaves the fixture results unchanged (including the two
+// under-threshold words); it only rescues a borderline word when the stretched
+// reading agrees, as with short 4-letter prefixes on page photos.
+static void test_consensus_matches() {
+    for (int v = 0; v < WV_N; v++) {
+        WordResult a, b;
+        bool oka = word_reader_read(wv_strip[v], nullptr, &a);
+        bool okb = word_reader_read_consensus(wv_strip[v], nullptr, &b);
+        TEST_ASSERT_EQUAL_STRING(seed_word(a.word), seed_word(b.word));
+        TEST_ASSERT_FLOAT_WITHIN(1e-2f, a.margin, b.margin);
+        TEST_ASSERT_EQUAL(oka, okb);
+        TEST_ASSERT_TRUE_MESSAGE(okb == word_reader_read(wv_strip[v], nullptr, &a), "consensus changed fixture acceptance");
+    }
+}
+
 static int banned;
 static bool not_banned(int w) { return w != banned; }
 
@@ -68,6 +83,7 @@ int main() {
     RUN_TEST(test_network_bit_exact);
     RUN_TEST(test_logp_matches);
     RUN_TEST(test_words_match);
+    RUN_TEST(test_consensus_matches);
     RUN_TEST(test_allowed_filter);
     RUN_TEST(test_blank_strip);
     return UNITY_END();

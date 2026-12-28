@@ -104,13 +104,13 @@ def test_written_words_go_when_the_seed_loads(dev):
 
 
 def test_written_words_go_when_the_list_is_left(dev):
-    """Back from the list goes to typing the words in (they stay in buffers
-    the app wipes), then Home."""
+    """Back from the list returns to a fresh scanner (the words stay in
+    buffers the app wipes), then Home."""
     read_demo_page(dev)
     dev.back()
     dev.tap("Discard")
     dev.wait(300)
-    assert dev.screen == "ENTER_WORDS", dev.text()
+    assert dev.screen == "SCAN_SEED", dev.text()
     assert words_in(lvgl_pool(dev)) == []
     while dev.screen != "HOME":
         dev.back()

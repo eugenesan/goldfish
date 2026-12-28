@@ -229,7 +229,7 @@ words than the backup. Tap a word to see its own picture from the photo and
 change it, remove it (a heading, a passphrase line), or add a missing word
 before it. The button at the bottom always names the next step (Fix word 7, Add
 word 24) and becomes "Matches my backup" only once there are exactly 12 or 24
-words with a valid checksum; nothing goes in without it. Back asks before the words read are forgotten. The last word is read
+words with a valid checksum; nothing goes in without it. Back asks before the words read are forgotten, then returns to a fresh Scan seed. The last word is read
 like the others, not forced to fit the checksum, since a checksum that doesn't
 match is how a misread word further up shows; if it couldn't be read while all
 other words are known, its screen offers the word that fits, read again from

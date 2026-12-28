@@ -128,7 +128,7 @@ def test_written_page_is_read(dev):
     assert dev.screen == "PAGE_REVIEW"
     dev.back()
     dev.tap("Discard")
-    assert dev.screen == "ENTER_WORDS"
+    assert dev.screen == "SCAN_SEED"
 
 
 def test_qr_held_still_does_not_read_words(dev):

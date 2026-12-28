@@ -32,6 +32,8 @@ static void open_card(kern_nfc_t *nfc, kern_seedkeeper_t *sk) {
   TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_card_status(sk, &st));
   TEST_ASSERT_EQUAL(1, st.setup_done);
   TEST_ASSERT_EQUAL(1, st.needs_secure_channel);
+  TEST_ASSERT_EQUAL(5, st.pin_tries_left);
+  TEST_ASSERT_EQUAL(1, st.puk_tries_left);
 }
 
 static void test_secure_channel_full_flow(void) {
@@ -187,6 +189,100 @@ static int dummy_transmit(void *ctx, const uint8_t *apdu, size_t apdu_len,
   return -1;
 }
 
+static void test_secure_channel_setup_change_reset(void) {
+  kern_nfc_t nfc;
+  kern_seedkeeper_t sk;
+  kern_seedkeeper_card_status_t st;
+  uint8_t blob[4] = {0x00, 0xAA, 0xBB, 0xCC};
+  uint8_t fp[SEEDKEEPER_FINGERPRINT_SIZE];
+  uint16_t id = 0;
+
+  kern_nfc_mock_blank();
+  memset(&nfc, 0, sizeof(nfc));
+  nfc.fd = -1;
+  TEST_ASSERT_EQUAL(0, kern_nfc_prepare(&nfc));
+  TEST_ASSERT_EQUAL(0, kern_nfc_wait_card(&nfc));
+  seedkeeper_init(&sk, (kern_seedkeeper_transport_t){.transmit = nfc_transmit},
+                  &nfc);
+  seedkeeper_require_secure_channel(&sk, 1);
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_refresh(&sk));
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_card_status(&sk, &st));
+  TEST_ASSERT_EQUAL(0, st.setup_done);
+  TEST_ASSERT_EQUAL(1, st.needs_secure_channel);
+  TEST_ASSERT_EQUAL(0, st.pin_tries_left);
+  TEST_ASSERT_EQUAL(0, st.puk_tries_left);
+
+  /* 0x81 identifies a blank card; 0xAD is refused until setup is done. */
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_sc_identify(&sk));
+  TEST_ASSERT_EQUAL(SEEDKEEPER_ERR_STATUS,
+                    seedkeeper_verify_authentikey_live(&sk));
+  TEST_ASSERT_EQUAL_HEX16(SEEDKEEPER_SW_SETUP_NOT_DONE, sk.last_sw);
+  TEST_ASSERT_EQUAL(SEEDKEEPER_ERR_STATUS,
+                    seedkeeper_verify_pin(&sk, "123456"));
+  TEST_ASSERT_EQUAL_HEX16(SEEDKEEPER_SW_SETUP_NOT_DONE, sk.last_sw);
+
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_setup_card(&sk, "2468"));
+  TEST_ASSERT_EQUAL(SEEDKEEPER_ERR_STATUS,
+                    seedkeeper_setup_card(&sk, "9999"));
+  TEST_ASSERT_EQUAL_HEX16(SEEDKEEPER_SW_SETUP_ALREADY_DONE, sk.last_sw);
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_card_status(&sk, &st));
+  TEST_ASSERT_EQUAL(1, st.setup_done);
+  TEST_ASSERT_EQUAL(5, st.pin_tries_left);
+  TEST_ASSERT_EQUAL(1, st.puk_tries_left);
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_verify_authentikey_live(&sk));
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_verify_pin(&sk, "2468"));
+  TEST_ASSERT_EQUAL(SEEDKEEPER_ERR_STATUS,
+                    seedkeeper_verify_pin(&sk, "123456"));
+  TEST_ASSERT_EQUAL_HEX16(0x63C4, sk.last_sw);
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_verify_pin(&sk, "2468"));
+
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK,
+                    seedkeeper_import_secret(&sk, SEEDKEEPER_TYPE_DATA, 0,
+                                             "keep", blob, sizeof(blob), &id,
+                                             fp));
+  TEST_ASSERT_EQUAL(SEEDKEEPER_ERR_STATUS,
+                    seedkeeper_change_pin(&sk, "0000", "13579"));
+  TEST_ASSERT_EQUAL_HEX16(0x63C4, sk.last_sw);
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_change_pin(&sk, "2468", "13579"));
+  TEST_ASSERT_EQUAL(1, sk.pin_verified);
+  TEST_ASSERT_EQUAL_STRING("13579", sk.pin);
+  kern_seedkeeper_header_t h[4];
+  size_t n = 4;
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_list_headers(&sk, h, &n));
+  TEST_ASSERT_EQUAL(1, n);
+  TEST_ASSERT_EQUAL_STRING("keep", h[0].label);
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_verify_pin(&sk, "13579"));
+
+  /* Burn PIN to 0, then wrong PUK (1 try) resets to factory. */
+  for (int i = 0; i < 5; i++)
+    TEST_ASSERT_EQUAL(SEEDKEEPER_ERR_STATUS,
+                      seedkeeper_verify_pin(&sk, "0000"));
+  TEST_ASSERT_EQUAL_HEX16(0x63C0, sk.last_sw);
+  TEST_ASSERT_EQUAL(SEEDKEEPER_ERR_STATUS,
+                    seedkeeper_unblock_pin(&sk, "123456"));
+  TEST_ASSERT_EQUAL_HEX16(SEEDKEEPER_SW_RESET_TO_FACTORY, sk.last_sw);
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_card_status(&sk, &st));
+  TEST_ASSERT_EQUAL(0, st.setup_done);
+  /* Before setup again, SeedKeeper commands are refused (9C04). */
+  kern_seedkeeper_memory_status_t mem;
+  TEST_ASSERT_EQUAL(SEEDKEEPER_ERR_STATUS, seedkeeper_memory_status(&sk, &mem));
+  TEST_ASSERT_EQUAL_HEX16(SEEDKEEPER_SW_SETUP_NOT_DONE, sk.last_sw);
+  int setup_done = -1, pin_tries = -1, puk_tries = -1, secrets = -1;
+  kern_nfc_mock_get_status(0, &setup_done, &pin_tries, &puk_tries, &secrets);
+  TEST_ASSERT_EQUAL(0, setup_done);
+  TEST_ASSERT_EQUAL(0, secrets);
+
+  /* Card is reusable via setup again. */
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_refresh(&sk));
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_setup_card(&sk, "2468"));
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_verify_pin(&sk, "2468"));
+  TEST_ASSERT_EQUAL(SEEDKEEPER_OK, seedkeeper_card_status(&sk, &st));
+  TEST_ASSERT_EQUAL(1, st.setup_done);
+  TEST_ASSERT_EQUAL(5, st.pin_tries_left);
+  TEST_ASSERT_EQUAL(1, st.puk_tries_left);
+  kern_nfc_close(&nfc);
+}
+
 static void test_plaintext_refused_when_required(void) {
   kern_seedkeeper_t sk;
   seedkeeper_init(&sk, (kern_seedkeeper_transport_t){.transmit = dummy_transmit},
@@ -205,6 +301,12 @@ static void test_plaintext_refused_when_required(void) {
                     seedkeeper_import_secret(&sk, SEEDKEEPER_TYPE_DATA, 0, "x",
                                              secret, sizeof(secret), nullptr,
                                              nullptr));
+  TEST_ASSERT_EQUAL(SEEDKEEPER_ERR_DOWNGRADE,
+                    seedkeeper_setup_card(&sk, "2468"));
+  TEST_ASSERT_EQUAL(SEEDKEEPER_ERR_DOWNGRADE,
+                    seedkeeper_change_pin(&sk, "1234", "2468"));
+  TEST_ASSERT_EQUAL(SEEDKEEPER_ERR_DOWNGRADE,
+                    seedkeeper_unblock_pin(&sk, "puk1"));
 }
 
 void setUp() {}
@@ -214,6 +316,7 @@ int main(int argc, char **argv) {
   UNITY_BEGIN();
   RUN_TEST(test_secure_channel_full_flow);
   RUN_TEST(test_wrong_pin_and_lock);
+  RUN_TEST(test_secure_channel_setup_change_reset);
   RUN_TEST(test_plaintext_refused_when_required);
   return UNITY_END();
 }

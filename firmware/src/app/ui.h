@@ -230,6 +230,9 @@ void ui_sk_hub_begin();
 void ui_sk_hub_identify();
 void ui_sk_hub_list();
 void ui_sk_hub_info();
+void ui_sk_hub_setup();
+void ui_sk_hub_change_pin();
+void ui_sk_hub_reset();
 void ui_sk_secret_open(int index);
 void ui_sk_cancel();
 void ui_dev_scroll(int dy);          // dev shell: scroll current screen's scrollable area

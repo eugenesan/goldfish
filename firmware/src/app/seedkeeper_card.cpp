@@ -35,6 +35,10 @@ static bool s_other_card;
  * reject a swapped card on reconnect/relogin. */
 static uint8_t s_session_fp[32];
 static bool s_session_valid;
+/* Status cache from the last identify/GET_STATUS of the open card. */
+static bool s_status_valid;
+static bool s_setup_done;
+static kern_seedkeeper_card_status_t s_status;
 static volatile bool s_cancel_requested;
 static uint8_t s_seen_fps[SK_MAX_SEEN][32];
 static int s_seen_count;
@@ -107,6 +111,48 @@ static void sk_err_status(const kern_seedkeeper_t *sk, char *err,
     snprintf(err, err_cap, "Card communication failed");
 }
 
+static void sk_err_status_hint(const kern_seedkeeper_t *sk, char *err,
+                               size_t err_cap) {
+  if (!err || !err_cap)
+    return;
+  char msg[64];
+  sk_err_status(sk, msg, sizeof(msg));
+  snprintf(err, err_cap, "%s. See SeedKeeper hub > Card info.", msg);
+}
+
+static void sk_cache_status(const kern_seedkeeper_card_status_t *st) {
+  if (!st)
+    return;
+  s_status = *st;
+  s_status_valid = true;
+  s_setup_done = st->setup_done != 0;
+}
+
+static int sk_pin_ok(const char *pin) {
+  if (!pin)
+    return 0;
+  size_t n = strlen(pin);
+  if (n < SEEDKEEPER_PIN_MIN || n > SEEDKEEPER_PIN_MAX)
+    return 0;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)pin[i];
+    if (c < 0x20 || c > 0x7e)
+      return 0;
+  }
+  return 1;
+}
+
+static int sk_protocol_v02(const kern_seedkeeper_card_status_t *st) {
+  return st->protocol_major > 0 ||
+         (st->protocol_major == 0 && st->protocol_minor >= 2);
+}
+
+static void sk_forget_session_pin() {
+  s_logged_in = false;
+  sk_scrub(s_pin, sizeof(s_pin));
+  s_session_valid = false;
+}
+
 void sk_card_close() {
   if (s_open)
     kern_nfc_close(&s_nfc);
@@ -114,6 +160,9 @@ void sk_card_close() {
   s_logged_in = false;
   s_card_identified = false;
   s_session_valid = false;
+  s_status_valid = false;
+  s_setup_done = false;
+  memset(&s_status, 0, sizeof(s_status));
   sk_scrub(s_pin, sizeof(s_pin));
   sk_scrub(s_card_fp, sizeof(s_card_fp));
   sk_scrub(s_session_fp, sizeof(s_session_fp));
@@ -151,6 +200,9 @@ static int card_identify(const char *pin, bool store_pin, bool remember,
                          size_t err_cap) {
   s_logged_in = false;
   s_card_identified = false;
+  s_status_valid = false;
+  s_setup_done = false;
+  memset(&s_status, 0, sizeof(s_status));
   memset(s_card_fp, 0, sizeof(s_card_fp));
 
   sk_scrub(&s_nfc, sizeof(s_nfc));
@@ -180,16 +232,12 @@ static int card_identify(const char *pin, bool store_pin, bool remember,
     sk_err_status(&s_sk, err, err_cap);
     return -1;
   }
-  if (!st.setup_done) {
-    if (err)
-      snprintf(err, err_cap, "Card is not set up");
-    return -1;
-  }
   if (!st.needs_secure_channel) {
     if (err)
       snprintf(err, err_cap, "Secure-channel card required");
     return -1;
   }
+  sk_cache_status(&st);
   if (seedkeeper_sc_identify(&s_sk) != 0) {
     s_other_card = expected_fp && s_sk.auth_failed;
     if (s_sk.auth_failed && err)
@@ -200,8 +248,10 @@ static int card_identify(const char *pin, bool store_pin, bool remember,
     return -1;
   }
   /* Liveness proof: a recorded 0x81 handshake reply cannot answer an
-   * encrypted 0xAD through the fresh ECDH session. */
-  if (seedkeeper_verify_authentikey_live(&s_sk) != 0) {
+   * encrypted 0xAD through the fresh ECDH session.  A not-yet-set-up
+   * applet refuses 0xAD (9C04) until INS 0x2A runs, so blank-card setup
+   * relies on the fresh 0x81 handshake and the Check-card confirmation. */
+  if (st.setup_done && seedkeeper_verify_authentikey_live(&s_sk) != 0) {
     if (s_sk.auth_failed && err)
       snprintf(err, err_cap, "Card identity mismatch");
     else if (err)
@@ -231,6 +281,11 @@ static int card_identify(const char *pin, bool store_pin, bool remember,
     s_pending_valid = true;
   }
   if (pin) {
+    if (!st.setup_done) {
+      if (err)
+        snprintf(err, err_cap, "Card is not set up. See SeedKeeper hub > Set up card.");
+      return -1;
+    }
     if (store_pin) {
       sk_scrub(s_pin, sizeof(s_pin));
       snprintf(s_pin, sizeof(s_pin), "%s", pin);
@@ -295,6 +350,13 @@ int sk_card_login(const char *pin, char *err, size_t err_cap) {
    * without retrying.  On a lost link fall back to a fresh open below. */
   if (s_open && s_card_identified &&
       memcmp(s_card_fp, expected, 32) == 0) {
+    if (!s_status_valid || !s_setup_done) {
+      if (err)
+        snprintf(err, err_cap,
+                 "Card is not set up. See SeedKeeper hub > Set up card.");
+      sk_scrub(expected, sizeof(expected));
+      return -1;
+    }
     sk_scrub(s_pin, sizeof(s_pin));
     snprintf(s_pin, sizeof(s_pin), "%s", pin);
     int rc = seedkeeper_verify_pin(&s_sk, pin);
@@ -356,6 +418,394 @@ int sk_card_relogin(char *err, size_t err_cap) {
   sk_scrub(pin, sizeof(pin));
   sk_scrub(expected, sizeof(expected));
   return rc;
+}
+
+static void sk_err_set(char *err, size_t err_cap, const char *msg) {
+  if (err && err_cap)
+    snprintf(err, err_cap, "%s", msg ? msg : "Card error");
+}
+
+/* Re-open the card (no PIN) pinned to the accepted identity.  Used by the
+ * maintenance flows after a PIN screen or a card removal; never sends a
+ * credential by itself. */
+static int card_reopen_expected(const uint8_t expected[32], char *err,
+                                size_t err_cap) {
+  if (s_open && s_card_identified &&
+      memcmp(s_card_fp, expected, 32) == 0)
+    return 0;
+  sk_card_close();
+  s_other_card = false;
+  int rc = card_identify(nullptr, false, false, expected, nullptr, err,
+                         err_cap);
+  if (rc != 0 && s_other_card) {
+    /* A different card was presented: make the next attempt show it first. */
+    sk_card_reject_identity();
+  }
+  return rc;
+}
+
+int sk_card_setup_new(const char *pin, char *err, size_t err_cap) {
+  if (!sk_pin_ok(pin)) {
+    if (err && err_cap)
+      snprintf(err, err_cap, "PIN must be %d to %d characters",
+               SEEDKEEPER_PIN_MIN, SEEDKEEPER_PIN_MAX);
+    return -1;
+  }
+  if (!s_identified_valid) {
+    sk_err_set(err, err_cap,
+               "Identify the card first (SeedKeeper > Identify)");
+    return -1;
+  }
+  uint8_t expected[32];
+  memcpy(expected, s_identified_fp, 32);
+  if (card_reopen_expected(expected, err, err_cap) != 0) {
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+  if (!s_status_valid || s_setup_done) {
+    sk_err_set(err, err_cap,
+               "Card is already set up. Use Change PIN or Card info in SeedKeeper hub.");
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+  int rc = seedkeeper_setup_card(&s_sk, pin);
+  if (rc != 0) {
+    if (rc == SEEDKEEPER_ERR_RANDOM)
+      sk_err_set(err, err_cap,
+                 "Random generation failed; card was not changed.");
+    else if (rc == SEEDKEEPER_ERR_CANCEL)
+      sk_err_set(err, err_cap, "Cancelled");
+    else if (s_sk.last_sw == SEEDKEEPER_SW_SETUP_ALREADY_DONE)
+      sk_err_set(err, err_cap,
+                 "Card is already set up. Use Change PIN or Card info in SeedKeeper hub.");
+    else
+      sk_err_status_hint(&s_sk, err, err_cap);
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+  /* The applet setup does not validate the PIN; log in via VERIFY_PIN. */
+  s_setup_done = true;
+  if (s_status_valid) {
+    s_status.setup_done = 1;
+    s_status.pin_tries_left = SEEDKEEPER_PIN_TRIES_DEFAULT;
+    s_status.puk_tries_left = 1;
+  }
+  if (seedkeeper_verify_pin(&s_sk, pin) != 0) {
+    if (s_sk.last_sw == SEEDKEEPER_SW_OK || s_sk.last_sw == 0)
+      sk_err_set(err, err_cap,
+                 "Card was set up, but PIN verification failed. See Card info in SeedKeeper hub.");
+    else
+      sk_err_status_hint(&s_sk, err, err_cap);
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+  sk_scrub(s_pin, sizeof(s_pin));
+  snprintf(s_pin, sizeof(s_pin), "%s", pin);
+  memcpy(s_session_fp, expected, 32);
+  s_session_valid = true;
+  s_logged_in = true;
+  sk_scrub(expected, sizeof(expected));
+  return 0;
+}
+
+int sk_card_change_pin(const char *old_pin, const char *new_pin, char *err,
+                       size_t err_cap) {
+  if (!sk_pin_ok(old_pin) || !sk_pin_ok(new_pin)) {
+    if (err && err_cap)
+      snprintf(err, err_cap, "PIN must be %d to %d characters",
+               SEEDKEEPER_PIN_MIN, SEEDKEEPER_PIN_MAX);
+    return -1;
+  }
+  if (strcmp(old_pin, new_pin) == 0) {
+    sk_err_set(err, err_cap, "New PIN must differ from current PIN");
+    return -1;
+  }
+  if (!s_identified_valid) {
+    sk_err_set(err, err_cap,
+               "Identify the card first (SeedKeeper > Identify)");
+    return -1;
+  }
+  uint8_t expected[32];
+  memcpy(expected, s_identified_fp, 32);
+  if (card_reopen_expected(expected, err, err_cap) != 0) {
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+  if (!s_status_valid || !s_setup_done) {
+    sk_err_set(err, err_cap,
+               "Card is not set up. Use Set up card in SeedKeeper hub.");
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+  int rc = seedkeeper_change_pin(&s_sk, old_pin, new_pin);
+  if (rc != 0) {
+    sk_forget_session_pin();
+    if (rc == SEEDKEEPER_ERR_CANCEL)
+      sk_err_set(err, err_cap, "Cancelled");
+    else if (s_sk.last_sw == SEEDKEEPER_SW_PIN_BLOCKED)
+      sk_err_set(err, err_cap,
+                 "PIN is blocked. Use Factory reset in SeedKeeper hub (see Card info).");
+    else if ((s_sk.last_sw & 0xFFF0) == SEEDKEEPER_SW_PIN_FAILED)
+      sk_err_status_hint(&s_sk, err, err_cap);
+    else
+      sk_err_status_hint(&s_sk, err, err_cap);
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+  sk_scrub(s_pin, sizeof(s_pin));
+  snprintf(s_pin, sizeof(s_pin), "%s", new_pin);
+  memcpy(s_session_fp, expected, 32);
+  s_session_valid = true;
+  s_logged_in = true;
+  if (s_status_valid)
+    s_status.pin_tries_left = SEEDKEEPER_PIN_TRIES_DEFAULT;
+  sk_scrub(expected, sizeof(expected));
+  return 0;
+}
+
+int sk_card_factory_reset_step(bool puk_stage, const char *attempt,
+                               SkResetStep *out, char *err, size_t err_cap) {
+  if (!out)
+    return -1;
+  memset(out, 0, sizeof(*out));
+  if (attempt && !sk_pin_ok(attempt)) {
+    if (err && err_cap)
+      snprintf(err, err_cap, "%s must be %d to %d characters",
+               puk_stage ? "PUK" : "PIN", SEEDKEEPER_PIN_MIN,
+               SEEDKEEPER_PIN_MAX);
+    return -1;
+  }
+  if (!s_identified_valid) {
+    sk_err_set(err, err_cap,
+               "Identify the card first (SeedKeeper > Identify)");
+    return -1;
+  }
+  uint8_t expected[32];
+  memcpy(expected, s_identified_fp, 32);
+  if (card_reopen_expected(expected, err, err_cap) != 0) {
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+  kern_seedkeeper_card_status_t st;
+  if (seedkeeper_card_status(&s_sk, &st) != 0) {
+    sk_err_status_hint(&s_sk, err, err_cap);
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+  sk_cache_status(&st);
+  if (!sk_protocol_v02(&st)) {
+    sk_err_set(err, err_cap,
+               "Factory reset requires SeedKeeper v0.2 or newer");
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+  if (!st.setup_done) {
+    sk_err_set(err, err_cap,
+               "Card is not set up. Use Set up card in SeedKeeper hub.");
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+  if (st.pin_tries_left < 0 || st.puk_tries_left < 0) {
+    sk_err_set(err, err_cap,
+               "Card did not report PIN/PUK tries. See SeedKeeper hub > Card info.");
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+  bool stage_puk = st.pin_tries_left == 0;
+  if (!attempt || stage_puk != puk_stage) {
+    /* Probe (attempt == NULL) or re-derived from the card counters, so a
+     * resumed/interrupted reset enters the right stage without sending a
+     * typed attempt. */
+    out->puk_stage = stage_puk ? 1 : 0;
+    out->tries_left = stage_puk ? st.puk_tries_left : st.pin_tries_left;
+    sk_scrub(expected, sizeof(expected));
+    return 0;
+  }
+  if (stage_puk) {
+    if (st.puk_tries_left <= 0) {
+      sk_err_set(err, err_cap,
+                 "PUK is blocked. See SeedKeeper hub > Card info.");
+      sk_scrub(expected, sizeof(expected));
+      return -1;
+    }
+    int rc = seedkeeper_unblock_pin(&s_sk, attempt);
+    if (rc == 0) {
+      /* Correct PUK: PIN unblocked, no reset. */
+      out->puk_stage = 1;
+      out->aborted = 1;
+      out->tries_left = SEEDKEEPER_PIN_TRIES_DEFAULT;
+      sk_forget_session_pin();
+      sk_scrub(expected, sizeof(expected));
+      return 0;
+    }
+    if (rc == SEEDKEEPER_ERR_STATUS) {
+      uint16_t sw = s_sk.last_sw;
+      if (sw == SEEDKEEPER_SW_RESET_TO_FACTORY) {
+        kern_seedkeeper_card_status_t st2;
+        int src = seedkeeper_card_status(&s_sk, &st2);
+        if (src == 0)
+          sk_cache_status(&st2);
+        if (src == 0 && !st2.setup_done) {
+          out->puk_stage = 1;
+          out->done = 1;
+          out->tries_left = 0;
+          sk_forget_session_pin();
+          sk_scrub(expected, sizeof(expected));
+          return 0;
+        }
+        sk_err_set(err, err_cap,
+                   "Card reset could not be confirmed. See SeedKeeper hub > Card info.");
+        sk_scrub(expected, sizeof(expected));
+        return -1;
+      }
+      if ((sw & 0xFFF0) == SEEDKEEPER_SW_PIN_FAILED) {
+        out->puk_stage = 1;
+        out->tries_left = sw & 0xF;
+        sk_scrub(expected, sizeof(expected));
+        return 0;
+      }
+      if (sw == SEEDKEEPER_SW_PIN_BLOCKED)
+        sk_err_set(err, err_cap,
+                   "PUK is blocked. See SeedKeeper hub > Card info.");
+      else
+        sk_err_status_hint(&s_sk, err, err_cap);
+      sk_scrub(expected, sizeof(expected));
+      return -1;
+    }
+    if (rc == SEEDKEEPER_ERR_CANCEL) {
+      sk_err_set(err, err_cap, "Cancelled");
+      sk_scrub(expected, sizeof(expected));
+      return -1;
+    }
+    if (rc == SEEDKEEPER_ERR_IO) {
+      /* No blind resend of a counter-burning APDU.  Re-read GET_STATUS on
+       * a fresh connection to see whether FF00 already reset the card. */
+      uint8_t expected2[32];
+      memcpy(expected2, expected, 32);
+      kern_seedkeeper_card_status_t st2;
+      bool read_ok = false;
+      sk_card_close();
+      s_other_card = false;
+      if (card_identify(nullptr, false, false, expected2, nullptr, nullptr,
+                        0) == 0 &&
+          seedkeeper_card_status(&s_sk, &st2) == 0) {
+        sk_cache_status(&st2);
+        read_ok = true;
+      }
+      sk_scrub(expected2, sizeof(expected2));
+      if (read_ok && !st2.setup_done) {
+        out->puk_stage = 1;
+        out->done = 1;
+        out->tries_left = 0;
+        sk_forget_session_pin();
+        sk_scrub(expected, sizeof(expected));
+        return 0;
+      }
+      if (read_ok) {
+        out->puk_stage = st2.pin_tries_left == 0 ? 1 : 0;
+        out->tries_left = out->puk_stage ? st2.puk_tries_left
+                                         : st2.pin_tries_left;
+      }
+      sk_err_set(err, err_cap,
+                 "Card link lost. Reset was not retried; see SeedKeeper hub > Card info.");
+      sk_scrub(expected, sizeof(expected));
+      return -1;
+    }
+    sk_err_status_hint(&s_sk, err, err_cap);
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+
+  /* PIN stage: deliberate wrong PIN burns one try; correct PIN aborts. */
+  int rc = seedkeeper_verify_pin(&s_sk, attempt);
+  if (rc == 0) {
+    out->puk_stage = 0;
+    out->aborted = 1;
+    out->tries_left = SEEDKEEPER_PIN_TRIES_DEFAULT;
+    sk_forget_session_pin();
+    sk_scrub(s_sk.pin, sizeof(s_sk.pin));
+    s_sk.pin[0] = '\0';
+    s_sk.pin_verified = 0;
+    sk_scrub(expected, sizeof(expected));
+    return 0;
+  }
+  if (rc == SEEDKEEPER_ERR_STATUS) {
+    uint16_t sw = s_sk.last_sw;
+    if (sw == SEEDKEEPER_SW_PIN_BLOCKED) {
+      kern_seedkeeper_card_status_t st2 = st;
+      if (seedkeeper_card_status(&s_sk, &st2) == 0)
+        sk_cache_status(&st2);
+      out->puk_stage = 1;
+      out->tries_left = st2.puk_tries_left >= 0 ? st2.puk_tries_left : 0;
+      sk_scrub(expected, sizeof(expected));
+      return 0;
+    }
+    if ((sw & 0xFFF0) == SEEDKEEPER_SW_PIN_FAILED) {
+      int left = sw & 0xF;
+      if (left == 0) {
+        /* 63C0 is the applet's zero-tries-left blocked status; move to the
+         * PUK stage without spending another useless prompt. */
+        kern_seedkeeper_card_status_t st2 = st;
+        if (seedkeeper_card_status(&s_sk, &st2) == 0)
+          sk_cache_status(&st2);
+        out->puk_stage = 1;
+        out->tries_left = st2.puk_tries_left >= 0 ? st2.puk_tries_left : 0;
+      } else {
+        out->puk_stage = 0;
+        out->tries_left = left;
+      }
+      sk_scrub(expected, sizeof(expected));
+      return 0;
+    }
+    if (sw == SEEDKEEPER_SW_SETUP_NOT_DONE)
+      sk_err_set(err, err_cap,
+                 "Card is not set up. Use Set up card in SeedKeeper hub.");
+    else
+      sk_err_status_hint(&s_sk, err, err_cap);
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+  if (rc == SEEDKEEPER_ERR_CANCEL) {
+    sk_err_set(err, err_cap, "Cancelled");
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+  if (rc == SEEDKEEPER_ERR_IO) {
+    /* Re-read GET_STATUS only; never auto-resend VERIFY_PIN. */
+    uint8_t expected2[32];
+    memcpy(expected2, expected, 32);
+    kern_seedkeeper_card_status_t st2;
+    bool read_ok = false;
+    sk_card_close();
+    s_other_card = false;
+    if (card_identify(nullptr, false, false, expected2, nullptr, nullptr,
+                      0) == 0 &&
+        seedkeeper_card_status(&s_sk, &st2) == 0) {
+      sk_cache_status(&st2);
+      read_ok = true;
+    }
+    sk_scrub(expected2, sizeof(expected2));
+    if (read_ok && !st2.setup_done) {
+      out->puk_stage = 1;
+      out->done = 1;
+      out->tries_left = 0;
+      sk_forget_session_pin();
+      sk_scrub(expected, sizeof(expected));
+      return 0;
+    }
+    if (read_ok) {
+      out->puk_stage = st2.pin_tries_left == 0 ? 1 : 0;
+      out->tries_left = out->puk_stage ? st2.puk_tries_left
+                                       : st2.pin_tries_left;
+    }
+    sk_err_set(err, err_cap,
+               "Card link lost. Reset was not retried; see SeedKeeper hub > Card info.");
+    sk_scrub(expected, sizeof(expected));
+    return -1;
+  }
+  sk_err_status_hint(&s_sk, err, err_cap);
+  sk_scrub(expected, sizeof(expected));
+  return -1;
 }
 
 /* Operations retry once after a lost ISO-DEP session, re-opening the card with

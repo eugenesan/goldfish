@@ -1143,6 +1143,28 @@ static int run_control() {
 #else
             err = "mock backend not built";
 #endif
+        } else if (!strcmp(line, "mock_blank")) {
+#ifdef KERN_NFC_BACKEND_MOCK
+            kern_nfc_mock_blank();
+#else
+            err = "mock backend not built";
+#endif
+        } else if (sscanf(line, "mock_tries %d %d", &a, &b) == 2) {
+#ifdef KERN_NFC_BACKEND_MOCK
+            kern_nfc_mock_set_tries(a, b);
+#else
+            err = "mock backend not built";
+#endif
+        } else if (!strcmp(line, "mock_status")) {
+#ifdef KERN_NFC_BACKEND_MOCK
+            int sd0, pt0, ut0, sc0, sd1, pt1, ut1, sc1;
+            kern_nfc_mock_get_status(0, &sd0, &pt0, &ut0, &sc0);
+            kern_nfc_mock_get_status(1, &sd1, &pt1, &ut1, &sc1);
+            printf("A setup=%d pin=%d puk=%d secrets=%d B setup=%d pin=%d puk=%d secrets=%d\n",
+                   sd0, pt0, ut0, sc0, sd1, pt1, ut1, sc1);
+#else
+            err = "mock backend not built";
+#endif
         } else if (!strcmp(line, "hang")) {   // never comes back: for testing what catches that
             for (volatile int i = 0;; i = i + 1) {}
         } else {

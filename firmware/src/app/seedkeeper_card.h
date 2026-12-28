@@ -86,6 +86,35 @@ void sk_card_fingerprint_words(const uint8_t fp[32], char w1[32], size_t c1,
 
 bool sk_card_logged_in();
 
+// First-time setup of a blank card (setup_done == 0): requires an accepted
+// identity (Send PIN / Check card).  Identifies the card with no PIN,
+// requires the applet not be set up and a secure channel, sends INS 0x2A
+// with a random discarded PUK, then verifies/logs in with the new PIN.
+int sk_card_setup_new(const char *pin, char *err, size_t err_cap);
+
+// Change the card PIN (INS 0x44) on a set-up card, preserving all secrets.
+// Requires an accepted identity; the applet verifies the old PIN (a wrong
+// old PIN burns exactly one try, reported as N tries left) and no retry is
+// made on failure.  On success the session PIN becomes new_pin.
+int sk_card_change_pin(const char *old_pin, const char *new_pin, char *err,
+                       size_t err_cap);
+
+typedef struct {
+  int puk_stage;  /* 1 when the next prompted entry is a PUK (PIN blocked) */
+  int tries_left; /* tries remaining for the current stage */
+  int done;       /* card reset confirmed via GET_STATUS (setup_done == 0) */
+  int aborted;    /* correct PIN or correct PUK entered; card not reset */
+} SkResetStep;
+
+// One prompted attempt of the v0.2 burn-based factory reset.  PIN stage:
+// wrong PIN burns a try; 63C0/9C0C moves to the PUK stage; correct PIN
+// aborts.  PUK stage: wrong PUK burns a try; FF00 wipes the card and is
+// confirmed with GET_STATUS; correct PUK aborts/unblocks.  Stage is
+// re-derived from GET_STATUS on entry so an interrupted reset resumes.
+// Refuses protocol < 0.2 and setup_done == 0; never blindly resends.
+int sk_card_factory_reset_step(bool puk_stage, const char *attempt,
+                               SkResetStep *out, char *err, size_t err_cap);
+
 // User-readable status text for a card status word (0/9000 -> communication
 // failed, as in kern's page).
 void sk_card_describe_status(uint16_t sw, char *buf, size_t cap);

@@ -43,6 +43,7 @@ static UiScreen current = UI_HOME;
 static bool fresh_backup;                // Seed loaded screen follows a checked backup
 static void new_seed_wipe();
 static void sk_card_ui_close();
+static void sk_clear_flow_secrets();
 static void sk_new_cb(lv_event_t *);
 static void sk_load_cb(lv_event_t *);
 static void sk_save_cb(lv_event_t *);
@@ -6902,6 +6903,7 @@ static void power_off_cancel_cb(lv_event_t *) {
     ui_goto(back);
 }
 static void ui_wipe_and_power_off() {
+    sk_clear_flow_secrets();
     /* Emergency/confirmed power-off must never wait for a worker or
      * measurement: stop card work, wipe RAM state and power off now. */
     sk_card_cancel_work();
@@ -6984,6 +6986,9 @@ enum SkFlow {
     SK_FLOW_HUB_INFO,
     SK_FLOW_HUB_DELETE,
     SK_FLOW_HUB_IDENTIFY,
+    SK_FLOW_HUB_SETUP,
+    SK_FLOW_HUB_CHANGE_PIN,
+    SK_FLOW_HUB_RESET,
 };
 static SkFlow sk_flow = SK_FLOW_NONE;
 static int sk_step;
@@ -6992,7 +6997,19 @@ static UiScreen sk_error_back = UI_NEW_SEED;
 static UiScreen sk_text_back_screen = UI_HOME;
 static char sk_pin[SEEDKEEPER_PIN_MAX + 1];
 static char sk_pin_disp[SEEDKEEPER_PIN_MAX + 3];
-static char sk_pin_title[24] = "SeedKeeper PIN";
+static char sk_pin_title[40] = "SeedKeeper PIN";
+static char sk_pin_hint_msg[96] = "Enter card PIN (4-16 characters)";
+static bool sk_pin_hint_err;
+/* Multi-step PIN setup/change inputs (scrubbed after copying to the worker
+ * or on every cancel/back path). */
+static char sk_pin_first[SEEDKEEPER_PIN_MAX + 1];
+static char sk_pin_new[SEEDKEEPER_PIN_MAX + 1];
+/* Reset burn-loop UI state (PIN stage then PUK stage). */
+static bool sk_reset_puk_stage;
+static int sk_reset_tries = -1;
+/* Optional primary action on the generic result screen (reset -> set up). */
+static void (*sk_text_action_cb)();
+static char sk_text_action_label[24];
 static char sk_label_buf[SEEDKEEPER_MAX_LABEL + 1];
 static bool sk_label_inited;
 static int sk_label_layer;
@@ -7009,8 +7026,9 @@ static int sk_selected = -1;
 static uint16_t sk_delete_id;
 static uint16_t sk_saved_id;
 static lv_timer_t *sk_timer;
-static lv_obj_t *sk_pin_lbl, *sk_pin_hint;
+static lv_obj_t *sk_pin_lbl, *sk_pin_hint, *sk_pin_toggle;
 static int sk_pin_layer;
+static bool sk_pin_hidden = true;
 static lv_obj_t *sk_pin_kb;
 static lv_obj_t *sk_label_field, *sk_label_kb;
 
@@ -7022,6 +7040,7 @@ static volatile bool sk_work_done;
 static volatile bool sk_work_cancelled;
 static uint32_t sk_work_gen, sk_work_current;
 static char sk_pin_copy[SEEDKEEPER_PIN_MAX + 1];
+static char sk_pin_copy_b[SEEDKEEPER_PIN_MAX + 1];
 static struct {
     int kind;
     UiScreen screen;
@@ -7029,15 +7048,36 @@ static struct {
     SeedEntropy seed;
     char passphrase[256];
     size_t pass_len;
+    SkResetStep reset;
 } sk_result;
 static bool sk_thread_started;
 #if defined(GOLDFISH_NEXUS_TARGET) || defined(GOLDFISH_NEXUS_WORKERS)
 static pthread_t sk_thread;
 #endif
 
+static void sk_clear_flow_secrets() {
+    secure_zero(sk_pin_first, sizeof(sk_pin_first));
+    secure_zero(sk_pin_new, sizeof(sk_pin_new));
+    secure_zero(sk_pin_copy_b, sizeof(sk_pin_copy_b));
+    secure_zero(sk_pin, sizeof(sk_pin));
+    secure_zero(sk_pin_disp, sizeof(sk_pin_disp));
+    sk_pin_hint_err = false;
+}
+
+static void sk_pin_prepare(UiScreen back, const char *title, const char *hint) {
+    sk_pin_back = back;
+    snprintf(sk_pin_title, sizeof(sk_pin_title), "%s", title && title[0] ? title : "SeedKeeper PIN");
+    snprintf(sk_pin_hint_msg, sizeof(sk_pin_hint_msg), "%s",
+             hint && hint[0] ? hint : "Enter card PIN (4-16 characters)");
+    sk_pin_hint_err = false;
+    secure_zero(sk_pin, sizeof(sk_pin));
+    secure_zero(sk_pin_disp, sizeof(sk_pin_disp));
+}
+
 static void sk_close_card_now(bool clear_input) {
     sk_card_close();
     secure_zero(sk_pin_copy, sizeof(sk_pin_copy));
+    secure_zero(sk_pin_copy_b, sizeof(sk_pin_copy_b));
     secure_zero(sk_result.passphrase, sizeof(sk_result.passphrase));
     seedqr_wipe(&sk_result.seed);
     if (clear_input) {
@@ -7121,12 +7161,27 @@ static void sk_header_label(const kern_seedkeeper_header_t *h, char *out, size_t
 }
 
 // --- PIN keypad ------------------------------------------------------------
+static const char *sk_pin_hint_text() {
+    return sk_pin_hint_msg[0] ? sk_pin_hint_msg : "Enter card PIN (4-16 characters)";
+}
+static void sk_pin_show_hint(lv_obj_t *label, bool err) {
+    if (!label) return;
+    lv_label_set_text(label, sk_pin_hint_text());
+    lv_obj_set_style_text_color(label, err ? RED : TEXT_3, 0);
+}
 static void sk_pin_refresh() {
     size_t n = strlen(sk_pin), o = 0;
-    for (size_t i = 0; i < n; i++) sk_pin_disp[o++] = '*';
+    for (size_t i = 0; i < n; i++) sk_pin_disp[o++] = sk_pin_hidden ? '*' : sk_pin[i];
     sk_pin_disp[o++] = '_';
     sk_pin_disp[o] = 0;
     if (sk_pin_lbl) lv_label_set_text_static(sk_pin_lbl, sk_pin_disp);
+    if (sk_pin_toggle)
+        lv_label_set_text(lv_obj_get_child(sk_pin_toggle, 0), sk_pin_hidden ? ICON_EYE_OFF : ICON_EYE);
+}
+static void sk_pin_toggle_cb(lv_event_t *) {
+    if (ui_current() != UI_SK_PIN) return;
+    sk_pin_hidden = !sk_pin_hidden;
+    sk_pin_refresh();
 }
 void ui_sk_pin_key(int k) {
     if (ui_current() != UI_SK_PIN) return;
@@ -7138,14 +7193,26 @@ void ui_sk_pin_key(int k) {
         sk_pin[n] = char(k);
         sk_pin[n + 1] = 0;
     }
-    if (sk_pin_hint) {
-        lv_obj_set_style_text_color(sk_pin_hint, TEXT_3, 0);
-        lv_label_set_text(sk_pin_hint, "Enter card PIN (4-16 characters)");
-    }
+    if (sk_pin_hint) sk_pin_show_hint(sk_pin_hint, false);
+    sk_pin_hint_err = false;
     sk_pin_refresh();
 }
+static void sk_reset_cancel_to_text();
+static void sk_setup_start();
+static void sk_setup_confirmed_cb() {
+    if (sk_flow != SK_FLOW_HUB_SETUP) return;
+    sk_step = 0;
+    ui_goto(UI_SK_BUSY);
+}
 static void sk_pin_back_cb(lv_event_t *) {
+    if (sk_flow == SK_FLOW_HUB_RESET) {
+        sk_clear_flow_secrets();
+        sk_reset_cancel_to_text();
+        return;
+    }
     UiScreen back = sk_pin_back;
+    sk_flow = SK_FLOW_NONE;
+    sk_clear_flow_secrets();
     ui_goto(back);
 }
 static void sk_pin_ok_cb(lv_event_t *) {
@@ -7156,10 +7223,67 @@ static void sk_pin_ok_cb(lv_event_t *) {
             lv_label_set_text_fmt(sk_pin_hint, "PIN must be %d to %d characters",
                                   SEEDKEEPER_PIN_MIN, SEEDKEEPER_PIN_MAX);
             lv_obj_set_style_text_color(sk_pin_hint, RED, 0);
+            sk_pin_hint_err = true;
         }
         return;
     }
-    sk_step = 0;
+    if (sk_flow == SK_FLOW_HUB_SETUP) {
+        if (sk_step == 0) {
+            memcpy(sk_pin_first, sk_pin, sizeof(sk_pin_first));
+            sk_step = 1;
+            sk_pin_prepare(UI_SK_HUB, "Confirm new PIN", "Re-enter the same PIN");
+            ui_goto(UI_SK_PIN);
+            return;
+        }
+        if (strcmp(sk_pin, sk_pin_first) != 0) {
+            secure_zero(sk_pin_first, sizeof(sk_pin_first));
+            sk_step = 0;
+            sk_pin_prepare(UI_SK_HUB, "New card PIN", "PINs do not match. Choose 4-16 characters.");
+            sk_pin_hint_err = true;
+            ui_goto(UI_SK_PIN);
+            return;
+        }
+        secure_zero(sk_pin_first, sizeof(sk_pin_first));
+        ask("Set up card?",
+            "No PIN recovery exists. A forgotten PIN means factory reset and loss of the card's secrets. The PUK is random and discarded.",
+            "Set up", sk_setup_confirmed_cb, true);
+        return;
+    }
+    if (sk_flow == SK_FLOW_HUB_CHANGE_PIN) {
+        if (sk_step == 0) {
+            memcpy(sk_pin_first, sk_pin, sizeof(sk_pin_first));
+            sk_step = 1;
+            sk_pin_prepare(UI_SK_HUB, "New PIN", "Choose 4-16 characters");
+            ui_goto(UI_SK_PIN);
+            return;
+        }
+        if (sk_step == 1) {
+            if (strcmp(sk_pin, sk_pin_first) == 0) {
+                sk_pin_prepare(UI_SK_HUB, "New PIN", "New PIN must differ from current PIN");
+                sk_pin_hint_err = true;
+                ui_goto(UI_SK_PIN);
+                return;
+            }
+            memcpy(sk_pin_new, sk_pin, sizeof(sk_pin_new));
+            sk_step = 2;
+            sk_pin_prepare(UI_SK_HUB, "Confirm new PIN", "Re-enter the new PIN");
+            ui_goto(UI_SK_PIN);
+            return;
+        }
+        if (strcmp(sk_pin, sk_pin_new) != 0) {
+            secure_zero(sk_pin_new, sizeof(sk_pin_new));
+            sk_step = 1;
+            sk_pin_prepare(UI_SK_HUB, "New PIN", "PINs do not match. Choose 4-16 characters.");
+            sk_pin_hint_err = true;
+            ui_goto(UI_SK_PIN);
+            return;
+        }
+        secure_zero(sk_pin_new, sizeof(sk_pin_new));
+        sk_step = 0;
+        ui_goto(UI_SK_BUSY);
+        return;
+    }
+    if (sk_flow != SK_FLOW_HUB_RESET) sk_step = 0;
     ui_goto(UI_SK_BUSY);
 }
 void ui_sk_pin_ok() { sk_pin_ok_cb(nullptr); }
@@ -7203,8 +7327,19 @@ static void sk_pin_kb_cb(lv_event_t *e) {
 }
 static void build_sk_pin() {
     lv_obj_t *scr = screen();
-    topbar(scr, sk_pin_title, sk_pin_back_cb);
-    sk_pin_hint = para(scr, "Enter card PIN (4-16 characters)", &inter_13, TEXT_3);
+    sk_pin_hidden = true;
+    lv_obj_t *bar = topbar(scr, sk_pin_title, sk_pin_back_cb);
+    // Eye beside the title: crossed out while the PIN is hidden, open while
+    // the characters are shown (same toggle as the Passphrase field).
+    constexpr int TOGGLE_W = 36;
+    sk_pin_toggle = lv_button_create(bar);
+    lv_obj_remove_style_all(sk_pin_toggle);
+    lv_obj_set_size(sk_pin_toggle, TOGGLE_W, 44);
+    lv_obj_align(sk_pin_toggle, LV_ALIGN_RIGHT_MID, -2, 2);
+    lv_obj_set_ext_click_area(sk_pin_toggle, 8);
+    lv_obj_add_event_cb(sk_pin_toggle, sk_pin_toggle_cb, LV_EVENT_CLICKED, nullptr);
+    lv_obj_center(text(sk_pin_toggle, ICON_EYE_OFF, &icons_17, TEXT_2));
+    sk_pin_hint = para(scr, sk_pin_hint_text(), &inter_13, sk_pin_hint_err ? RED : TEXT_3);
     lv_obj_align(sk_pin_hint, LV_ALIGN_TOP_MID, 0, BAR + 2);
     lv_obj_t *f = card(scr, CW, 46);
     lv_obj_set_style_pad_all(f, 5, 0);
@@ -7242,6 +7377,15 @@ static void sk_busy_cancel_cb(lv_event_t *) {
     sk_work_cancelled = true;
     sk_work_gen++;
     sk_card_cancel_work();
+    if (sk_flow == SK_FLOW_HUB_RESET) {
+        sk_clear_flow_secrets();
+        sk_reset_cancel_to_text();
+        return;
+    }
+    if (sk_flow == SK_FLOW_HUB_SETUP || sk_flow == SK_FLOW_HUB_CHANGE_PIN) {
+        sk_flow = SK_FLOW_NONE;
+        sk_clear_flow_secrets();
+    }
     ui_goto(sk_busy_back_screen());
 }
 static void sk_busy_tick(lv_timer_t *t);
@@ -7257,6 +7401,10 @@ static void build_sk_busy() {
     else if (sk_flow == SK_FLOW_HUB_LIST) sub = "Listing secrets";
     else if (sk_flow == SK_FLOW_HUB_INFO) sub = "Reading card status";
     else if (sk_flow == SK_FLOW_HUB_DELETE) sub = "Deleting the secret";
+    else if (sk_flow == SK_FLOW_HUB_SETUP) sub = "Setting up the card";
+    else if (sk_flow == SK_FLOW_HUB_CHANGE_PIN) sub = "Changing the card PIN";
+    else if (sk_flow == SK_FLOW_HUB_RESET)
+        sub = sk_step < 0 ? "Reading card status" : sk_step ? "Burning a PUK try" : "Burning a PIN try";
     lv_obj_align(icon_badge(scr, ICON_SHIELD, ACCENT, ACCENT_DIM, 64), LV_ALIGN_TOP_MID, 0, 60);
     lv_obj_align(text(scr, title, &rethink_24, TEXT), LV_ALIGN_TOP_MID, 0, 146);
     lv_obj_align(para(scr, sub), LV_ALIGN_TOP_MID, 0, 184);
@@ -7304,10 +7452,10 @@ void ui_sk_label_ok(const char *label) {
     }
     if (!sk_label_buf[0]) snprintf(sk_label_buf, sizeof(sk_label_buf), "goldfish");
     sk_card_ui_close();
+    sk_clear_flow_secrets();
     sk_flow = SK_FLOW_SAVE;
     sk_step = 0;
-    sk_pin_back = UI_SK_LABEL;
-    snprintf(sk_pin_title, sizeof(sk_pin_title), "SeedKeeper PIN");
+    sk_pin_prepare(UI_SK_LABEL, "SeedKeeper PIN", "Enter card PIN (4-16 characters)");
     ui_goto(UI_SK_PIN);
 }
 static void sk_label_kb_cb(lv_event_t *e) {
@@ -7398,6 +7546,21 @@ static void sk_work_fn(uint32_t gen) {
     }
 
     if (sk_work_was_cancelled(gen)) return;
+    bool maintenance = sk_flow == SK_FLOW_HUB_SETUP ||
+                       sk_flow == SK_FLOW_HUB_CHANGE_PIN ||
+                       sk_flow == SK_FLOW_HUB_RESET;
+    if (maintenance && !sk_card_identified()) {
+        uint8_t fp[32];
+        bool is_new = false;
+        if (sk_card_identify(fp, &is_new, err, sizeof(err)) != 0) {
+            sk_result_fail(sk_work_was_cancelled(gen) ? "Cancelled" : err, UI_SK_HUB);
+            return;
+        }
+        if (sk_work_was_cancelled(gen)) return;
+        sk_format_card_identity(fp, is_new, true);
+        sk_result.kind = 5; /* Check card confirmation before PIN/PUK entries */
+        return;
+    }
     bool need_login = (sk_flow == SK_FLOW_LOAD && sk_step == 0) || sk_flow == SK_FLOW_NEW ||
                       sk_flow == SK_FLOW_SAVE || sk_flow == SK_FLOW_HUB_LIST ||
                       sk_flow == SK_FLOW_HUB_INFO;
@@ -7522,11 +7685,11 @@ static void sk_work_fn(uint32_t gen) {
         }
         snprintf(sk_text_title, sizeof(sk_text_title), "Card");
         snprintf(sk_text_body, sizeof(sk_text_body),
-                 "Protocol %u.%u\nApplet %u.%u\nSetup %s\nSecure channel %s\nPIN tries left %d\n\n"
+                 "Protocol %u.%u\nApplet %u.%u\nSetup %s\nSecure channel %s\nPIN tries left %d\nPUK tries left %d\n\n"
                  "Secrets %u\nMemory %u total, %u free\nLogs %d total, %d available",
                  st.protocol_major, st.protocol_minor, st.applet_major, st.applet_minor,
                  st.setup_done ? "done" : "not done", st.needs_secure_channel ? "required" : "off",
-                 st.pin_tries_left, mem.nb_secrets, mem.total_memory, mem.free_memory,
+                 st.pin_tries_left, st.puk_tries_left, mem.nb_secrets, mem.total_memory, mem.free_memory,
                  mem.nb_logs_total, mem.nb_logs_avail);
         sk_text_back_screen = UI_SK_HUB;
         sk_result_goto(UI_SK_TEXT);
@@ -7548,7 +7711,78 @@ static void sk_work_fn(uint32_t gen) {
         sk_result_goto(UI_SK_TEXT);
         return;
     }
+    if (sk_flow == SK_FLOW_HUB_SETUP) {
+        if (sk_card_setup_new(sk_pin_copy, err, sizeof(err)) != 0) {
+            sk_result_fail(err, UI_SK_HUB);
+            return;
+        }
+        secure_zero(sk_pin_copy, sizeof(sk_pin_copy));
+        snprintf(sk_text_title, sizeof(sk_text_title), "Card set up");
+        snprintf(sk_text_body, sizeof(sk_text_body),
+                 "The card is set up with the PIN you entered.\n\nThere is no PIN recovery: a forgotten PIN means factory reset and loss of the card's secrets. The PUK is random and discarded.");
+        sk_text_back_screen = UI_SK_HUB;
+        sk_result_goto(UI_SK_TEXT);
+        return;
+    }
+    if (sk_flow == SK_FLOW_HUB_CHANGE_PIN) {
+        if (sk_card_change_pin(sk_pin_copy_b, sk_pin_copy, err, sizeof(err)) != 0) {
+            sk_result_fail(err, UI_SK_HUB);
+            return;
+        }
+        secure_zero(sk_pin_copy, sizeof(sk_pin_copy));
+        secure_zero(sk_pin_copy_b, sizeof(sk_pin_copy_b));
+        snprintf(sk_text_title, sizeof(sk_text_title), "PIN changed");
+        snprintf(sk_text_body, sizeof(sk_text_body),
+                 "The card PIN was changed. Secrets on the card were kept.\n\nUse the new PIN the next time. There is no PIN recovery.");
+        sk_text_back_screen = UI_SK_HUB;
+        sk_result_goto(UI_SK_TEXT);
+        return;
+    }
+    if (sk_flow == SK_FLOW_HUB_RESET) {
+        SkResetStep step;
+        if (sk_card_factory_reset_step(sk_step > 0,
+                                       sk_step < 0 ? nullptr : sk_pin_copy,
+                                       &step, err, sizeof(err)) != 0) {
+            sk_result_fail(err, UI_SK_HUB);
+            return;
+        }
+        secure_zero(sk_pin_copy, sizeof(sk_pin_copy));
+        sk_result.kind = 6;
+        sk_result.reset = step;
+        return;
+    }
     sk_result_fail("Unknown card operation", UI_HOME);
+}
+
+static void sk_reset_cancel_to_text() {
+    sk_flow = SK_FLOW_NONE;
+    snprintf(sk_text_title, sizeof(sk_text_title), "Reset stopped");
+    char where[96];
+    if (sk_reset_tries >= 0)
+        snprintf(where, sizeof(where), "Last prompt: %s, %d %s left.",
+                 sk_reset_puk_stage ? "PUK" : "PIN", sk_reset_tries,
+                 sk_reset_tries == 1 ? "try" : "tries");
+    else
+        snprintf(where, sizeof(where), "Card info in SeedKeeper hub shows the current PIN/PUK tries.");
+    snprintf(sk_text_body, sizeof(sk_text_body),
+             "Reset stopped. The card was not set up again or wiped unless a PUK entry had already completed.\n\n%s\n\nUse Card info in SeedKeeper hub for the current state. Choose Factory reset again to resume; on cards set up here the PUK is random and discarded, so finishing reset and setting the card up again is the recovery path.",
+             where);
+    sk_text_action_label[0] = 0;
+    sk_text_action_cb = nullptr;
+    sk_text_back_screen = UI_SK_HUB;
+    sk_reset_puk_stage = false;
+    sk_reset_tries = -1;
+    ui_goto(UI_SK_TEXT);
+}
+
+static void sk_setup_start() {
+    sk_clear_flow_secrets();
+    sk_text_action_label[0] = 0;
+    sk_text_action_cb = nullptr;
+    sk_flow = SK_FLOW_HUB_SETUP;
+    sk_step = 0;
+    sk_pin_prepare(UI_SK_HUB, "New card PIN", "Choose 4-16 characters");
+    ui_goto(UI_SK_PIN);
 }
 
 static void sk_apply_result(uint32_t gen) {
@@ -7556,6 +7790,11 @@ static void sk_apply_result(uint32_t gen) {
         sk_close_card_now(false);
         return;
     }
+    bool maintenance = sk_flow == SK_FLOW_HUB_SETUP ||
+                       sk_flow == SK_FLOW_HUB_CHANGE_PIN ||
+                       sk_flow == SK_FLOW_HUB_RESET;
+    if (maintenance && sk_result.kind != 5)
+        sk_clear_flow_secrets();
     if (sk_result.kind == 1) {
         sk_fail(sk_result.err, sk_result.screen);
     } else if (sk_result.kind == 2) {
@@ -7579,6 +7818,57 @@ static void sk_apply_result(uint32_t gen) {
         ui_goto(UI_BACKUP_WARNING);
     } else if (sk_result.kind == 5) {
         ui_goto(UI_SK_CARD_CONFIRM);
+    } else if (sk_result.kind == 6) {
+        SkResetStep r = sk_result.reset;
+        sk_clear_flow_secrets();
+        if (r.done) {
+            sk_flow = SK_FLOW_NONE;
+            sk_reset_puk_stage = false;
+            sk_reset_tries = -1;
+            snprintf(sk_text_title, sizeof(sk_text_title), "Card reset");
+            snprintf(sk_text_body, sizeof(sk_text_body),
+                     "All secrets on the card were erased and the card is blank.\n\nThere is no PIN recovery. Set the card up again with a new PIN before storing anything on it.");
+            sk_text_back_screen = UI_SK_HUB;
+            snprintf(sk_text_action_label, sizeof(sk_text_action_label), "Set up card now");
+            sk_text_action_cb = sk_setup_start;
+            ui_goto(UI_SK_TEXT);
+        } else if (r.aborted) {
+            sk_flow = SK_FLOW_NONE;
+            sk_reset_puk_stage = false;
+            sk_reset_tries = -1;
+            snprintf(sk_text_title, sizeof(sk_text_title), "Reset aborted");
+            if (r.puk_stage)
+                snprintf(sk_text_body, sizeof(sk_text_body),
+                         "You entered the correct PUK. The card was not reset and the PIN was unblocked. Secrets on the card were kept.");
+            else
+                snprintf(sk_text_body, sizeof(sk_text_body),
+                         "You entered the correct PIN. The card was not reset and its secrets were kept.");
+            sk_text_action_label[0] = 0;
+            sk_text_action_cb = nullptr;
+            sk_text_back_screen = UI_SK_HUB;
+            ui_goto(UI_SK_TEXT);
+        } else {
+            sk_flow = SK_FLOW_HUB_RESET;
+            sk_step = r.puk_stage ? 1 : 0;
+            sk_reset_puk_stage = r.puk_stage != 0;
+            sk_reset_tries = r.tries_left;
+            char title[40], hint[96];
+            if (r.puk_stage) {
+                if (r.tries_left >= 0)
+                    snprintf(title, sizeof(title), "Reset PUK (%d left)", r.tries_left);
+                else
+                    snprintf(title, sizeof(title), "Reset PUK");
+                snprintf(hint, sizeof(hint), "Enter a wrong PUK; correct PUK aborts.");
+            } else {
+                if (r.tries_left >= 0)
+                    snprintf(title, sizeof(title), "Reset PIN (%d left)", r.tries_left);
+                else
+                    snprintf(title, sizeof(title), "Reset PIN");
+                snprintf(hint, sizeof(hint), "Enter a wrong PIN; correct PIN aborts.");
+            }
+            sk_pin_prepare(UI_SK_HUB, title, hint);
+            ui_goto(UI_SK_PIN);
+        }
     }
 }
 
@@ -7601,6 +7891,7 @@ static void *sk_thread_fn(void *arg) {
     uint32_t gen = (uint32_t)(uintptr_t)arg;
     sk_work_fn(gen);
     secure_zero(sk_pin_copy, sizeof(sk_pin_copy));
+    secure_zero(sk_pin_copy_b, sizeof(sk_pin_copy_b));
     if (sk_work_was_cancelled(gen))
         sk_card_close();   // UI zeroes the PIN after joining
     sk_work_done = true;
@@ -7626,6 +7917,10 @@ static void sk_start_work() {
     }
 #endif
     memcpy(sk_pin_copy, sk_pin, sizeof(sk_pin_copy));
+    if (sk_flow == SK_FLOW_HUB_CHANGE_PIN)
+        memcpy(sk_pin_copy_b, sk_pin_first, sizeof(sk_pin_copy_b));
+    else
+        secure_zero(sk_pin_copy_b, sizeof(sk_pin_copy_b));
     secure_zero(sk_result.passphrase, sizeof(sk_result.passphrase));
     seedqr_wipe(&sk_result.seed);
     memset(&sk_result, 0, sizeof(sk_result));
@@ -7643,6 +7938,7 @@ static void sk_start_work() {
 #endif
     sk_work_fn(sk_work_current);
     secure_zero(sk_pin_copy, sizeof(sk_pin_copy));
+    secure_zero(sk_pin_copy_b, sizeof(sk_pin_copy_b));
     sk_thread_started = false;
     sk_apply_result(sk_work_current);
 }
@@ -7666,6 +7962,10 @@ static void build_sk_error() {
     show(scr);
 }
 static void sk_text_done_cb(lv_event_t *) { ui_goto(sk_text_back_screen); }
+static void sk_text_action_event(lv_event_t *) {
+    void (*cb)() = sk_text_action_cb;
+    if (cb) cb();
+}
 static void build_sk_text() {
     lv_obj_t *scr = screen();
     topbar(scr, sk_text_title, sk_text_done_cb);
@@ -7677,12 +7977,22 @@ static void build_sk_text() {
     lv_label_set_long_mode(p, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(p, CW - 28);
     lv_obj_align(p, LV_ALIGN_TOP_LEFT, 0, 0);
-    place_bottom(btn_primary(scr, "Done", sk_text_done_cb));
+    if (sk_text_action_cb && sk_text_action_label[0])
+        place_bottom(btn_primary(scr, sk_text_action_label, sk_text_action_event));
+    else
+        place_bottom(btn_primary(scr, "Done", sk_text_done_cb));
     show(scr);
 }
 
 static void sk_card_confirm_cancel_cb(lv_event_t *) {
     sk_card_reject_identity();
+    if (sk_flow == SK_FLOW_HUB_SETUP || sk_flow == SK_FLOW_HUB_CHANGE_PIN ||
+        sk_flow == SK_FLOW_HUB_RESET) {
+        sk_flow = SK_FLOW_NONE;
+        sk_clear_flow_secrets();
+        ui_goto(UI_SK_HUB);
+        return;
+    }
     ui_goto(sk_pin_back ? sk_pin_back : UI_SK_HUB);
 }
 static void sk_card_confirm_ok_cb(lv_event_t *) {
@@ -7712,20 +8022,20 @@ static void build_sk_card_confirm() {
 static void sk_new_cb(lv_event_t *) {
     if (wallet_has_seed()) return;
     sk_card_ui_close();
+    sk_clear_flow_secrets();
     sk_flow = SK_FLOW_NEW;
     sk_step = 0;
-    sk_pin_back = UI_NEW_SEED;
-    snprintf(sk_pin_title, sizeof(sk_pin_title), "SeedKeeper PIN");
+    sk_pin_prepare(UI_NEW_SEED, "SeedKeeper PIN", "Enter card PIN (4-16 characters)");
     ui_goto(UI_SK_PIN);
 }
 static void sk_load_cb(lv_event_t *) {
     if (wallet_has_seed()) return;
     sk_card_ui_close();
+    sk_clear_flow_secrets();
     sk_flow = SK_FLOW_LOAD;
     sk_step = 0;
     sk_selected = -1;
-    sk_pin_back = UI_NEW_SEED;
-    snprintf(sk_pin_title, sizeof(sk_pin_title), "SeedKeeper PIN");
+    sk_pin_prepare(UI_NEW_SEED, "SeedKeeper PIN", "Enter card PIN (4-16 characters)");
     ui_goto(UI_SK_PIN);
 }
 static void sk_save_cb(lv_event_t *) {
@@ -7782,6 +8092,7 @@ static void build_sk_load_list() {
 // --- maintenance hub -------------------------------------------------------
 static void sk_hub_identify_cb(lv_event_t *) {
     sk_card_ui_close();
+    sk_clear_flow_secrets();
     sk_flow = SK_FLOW_HUB_IDENTIFY;
     sk_step = 0;
     ui_goto(UI_SK_BUSY);
@@ -7794,10 +8105,10 @@ static void sk_hub_list_cb(lv_event_t *) {
         return;
     }
     sk_card_ui_close();
+    sk_clear_flow_secrets();
     sk_flow = SK_FLOW_HUB_LIST;
     sk_step = 0;
-    sk_pin_back = UI_SK_HUB;
-    snprintf(sk_pin_title, sizeof(sk_pin_title), "SeedKeeper PIN");
+    sk_pin_prepare(UI_SK_HUB, "SeedKeeper PIN", "Enter card PIN (4-16 characters)");
     ui_goto(UI_SK_PIN);
 }
 static void sk_hub_info_cb(lv_event_t *) {
@@ -7808,35 +8119,94 @@ static void sk_hub_info_cb(lv_event_t *) {
         return;
     }
     sk_card_ui_close();
+    sk_clear_flow_secrets();
     sk_flow = SK_FLOW_HUB_INFO;
     sk_step = 0;
-    sk_pin_back = UI_SK_HUB;
-    snprintf(sk_pin_title, sizeof(sk_pin_title), "SeedKeeper PIN");
+    sk_pin_prepare(UI_SK_HUB, "SeedKeeper PIN", "Enter card PIN (4-16 characters)");
     ui_goto(UI_SK_PIN);
 }
-static void sk_hub_back_cb(lv_event_t *) { ui_goto(UI_HOME_MENU); }
+static void sk_hub_setup_cb(lv_event_t *) {
+    sk_card_ui_close();
+    sk_setup_start();
+}
+static void sk_hub_change_pin_cb(lv_event_t *) {
+    sk_card_ui_close();
+    sk_clear_flow_secrets();
+    sk_flow = SK_FLOW_HUB_CHANGE_PIN;
+    sk_step = 0;
+    sk_pin_prepare(UI_SK_HUB, "Current PIN", "Wrong current PIN burns one try");
+    ui_goto(UI_SK_PIN);
+}
+static void sk_reset_confirmed();
+static void sk_reset_confirm2();
+static void sk_reset_confirm1();
+static void sk_hub_reset_cb(lv_event_t *) {
+    sk_card_ui_close();
+    sk_clear_flow_secrets();
+    sk_reset_confirm1();
+}
+static void sk_reset_confirm1() {
+    ask("Factory reset card?",
+        "This erases all secrets on the card: burn the PIN tries, then send a wrong PUK. You can stop before the PUK entry.",
+        "Continue", sk_reset_confirm2, true);
+}
+static void sk_reset_confirm2() {
+    ask("Really reset card?",
+        "All secrets on the card will be permanently lost. The card can be set up again afterwards. Continue?",
+        "Reset card", sk_reset_confirmed, true);
+}
+static void sk_reset_confirmed() {
+    sk_clear_flow_secrets();
+    sk_flow = SK_FLOW_HUB_RESET;
+    sk_step = -1; /* probe GET_STATUS first, then prompt the derived stage */
+    sk_reset_puk_stage = false;
+    sk_reset_tries = -1;
+    sk_pin_prepare(UI_SK_HUB, "Reset", "Reading the card");
+    ui_goto(UI_SK_BUSY);
+}
+static void sk_hub_back_cb(lv_event_t *) {
+    sk_flow = SK_FLOW_NONE;
+    sk_clear_flow_secrets();
+    ui_goto(UI_HOME_MENU);
+}
 static void build_sk_hub() {
     lv_obj_t *scr = screen();
     topbar(scr, "SeedKeeper", sk_hub_back_cb);
-    const int RH = 52, STEP = RH + 1;
-    lv_obj_t *c = card(scr, CW, 3 * STEP - 1);
+    lv_obj_t *list = lv_obj_create(scr);
+    lv_obj_remove_style_all(list);
+    lv_obj_set_size(list, W, H - BAR);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, BAR);
+    lv_obj_set_style_pad_hor(list, M, 0);
+    lv_obj_set_style_pad_top(list, 2, 0);
+    lv_obj_set_style_pad_bottom(list, M, 0);
+    lv_obj_set_style_pad_row(list, 10, 0);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_style_width(list, 3, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(list, TEXT_3, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(list, LV_OPA_COVER, LV_PART_SCROLLBAR);
+    const int RH = 48, STEP = RH + 1;
+    lv_obj_t *c = card(list, CW, 6 * STEP - 1);
     lv_obj_set_style_pad_all(c, 0, 0);
     lv_obj_set_style_clip_corner(c, true, 0);
-    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, BAR + 2);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, 0);
     struct Row { const char *icon, *title, *sub; lv_event_cb_t cb; };
     const Row rows[] = {
         {ICON_SHIELD, "Identify card", "Check ID/Fingerprint", sk_hub_identify_cb},
         {ICON_WALLET, "Secrets", "List, inspect, delete", sk_hub_list_cb},
         {ICON_HASH, "Card info", "Status and memory", sk_hub_info_cb},
+        {ICON_CHECK_CIRCLE, "Set up card", "Blank card: choose PIN", sk_hub_setup_cb},
+        {ICON_KEY, "Change PIN", "Keep secrets; new PIN", sk_hub_change_pin_cb},
+        {ICON_TRASH, "Factory reset", "Wipe all secrets (v0.2)", sk_hub_reset_cb},
     };
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 6; i++) {
         if (i) divider(c, i * STEP - 1);
         lv_obj_t *r = list_row(c, rows[i].icon, rows[i].title, rows[i].sub, rows[i].cb, nullptr);
         lv_obj_set_height(r, RH);
         lv_obj_align(r, LV_ALIGN_TOP_MID, 0, i * STEP);
     }
-    lv_obj_align(para(scr, "Cards are trusted. Enter the PIN before tapping the card.", &inter_13, TEXT_3),
-                 LV_ALIGN_TOP_MID, 0, BAR + 2 + 3 * STEP + 12);
+    lv_obj_t *note = para(list, "Cards are trusted. Enter the PIN before tapping the card.", &inter_13, TEXT_3);
+    lv_obj_set_width(note, CW);
     show(scr);
 }
 
@@ -7935,6 +8305,9 @@ void ui_sk_hub_begin() { ui_goto(UI_SK_HUB); }
 void ui_sk_hub_identify() { sk_hub_identify_cb(nullptr); }
 void ui_sk_hub_list() { sk_hub_list_cb(nullptr); }
 void ui_sk_hub_info() { sk_hub_info_cb(nullptr); }
+void ui_sk_hub_setup() { sk_hub_setup_cb(nullptr); }
+void ui_sk_hub_change_pin() { sk_hub_change_pin_cb(nullptr); }
+void ui_sk_hub_reset() { sk_hub_reset_cb(nullptr); }
 void ui_sk_cancel() { sk_busy_cancel_cb(nullptr); }
 void ui_sk_secret_open(int index) {
     if (ui_current() != UI_SK_SECRETS || index < 0 || (size_t)index >= sk_header_count) return;
@@ -8723,6 +9096,10 @@ void ui_power_button_long() {
 
 void ui_goto(UiScreen s) {
     ask_close();
+    if (s != UI_SK_TEXT) {
+        sk_text_action_label[0] = 0;
+        sk_text_action_cb = nullptr;
+    }
     addr_qr_full_close();
     ui_screensaver(false);
     if (sk_timer) { lv_timer_delete(sk_timer); sk_timer = nullptr; }

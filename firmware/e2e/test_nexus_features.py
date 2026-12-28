@@ -107,6 +107,29 @@ def test_seedkeeper_pin_accepts_letters(dev):
     assert fingerprint_on_screen(dev) == Seed("abandon " * 11 + "about").fingerprint
 
 
+def test_seedkeeper_pin_show_characters(dev):
+    """SeedKeeper PIN starts hidden; the eye toggles show characters, and
+    re-entering the PIN screen hides them again."""
+    dev.tap("New / Load seed")
+    dev.tap("SeedKeeper load")
+    assert dev.screen == "SK_PIN" and "SeedKeeper PIN" in dev.text()
+    dev.key("abc")
+    for ch in "abcd":
+        dev.key(ch)
+    assert "****_" in dev.texts()
+    dev.tap_icon("EYE_OFF")
+    assert "abcd_" in dev.texts()
+    dev.tap_icon("EYE")
+    assert "****_" in dev.texts()
+    dev.back()
+    assert dev.screen == "NEW_SEED"
+    dev.tap("SeedKeeper load")
+    assert dev.screen == "SK_PIN"
+    dev.key("abc")
+    dev.key("a")
+    assert "****_" not in dev.texts() and "*_" in dev.texts()
+
+
 def test_seedkeeper_hub_identify_info_and_secrets(dev):
     dev.cmd("tap 220 20")
     dev.wait(150)

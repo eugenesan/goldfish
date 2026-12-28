@@ -2282,7 +2282,7 @@ static bool word_numbers;   // the keyboard has digits: the field holds a word's
 
 static bool word_filled_slot(int i) { return i >= 0 && i < 24 && word_idx[i] != WORD_EMPTY && word_idx[i] < 2048; }
 static bool word_any_filled() {
-    for (int i = 0; i < word_len; i++)
+    for (int i = 0; i < 24; i++)
         if (word_filled_slot(i)) return true;
     return false;
 }
@@ -2518,6 +2518,7 @@ static void words_back_cb(lv_event_t *) {
 // Passphrase's bars: Turn screen on the two with a keyboard, Seed words 12 | 24
 // on New seed and Enter words, and Type by abc | 123 (letters or word numbers)
 // on Enter words. A pair shows which is in use.
+static void word_list_open();
 static void words_menu_cb(lv_event_t *e) {
     const intptr_t what = (intptr_t)lv_event_get_user_data(e);
     const bool new_seed = ui_current() == UI_NEW_SEED;
@@ -2557,6 +2558,18 @@ void ui_words_menu() {
         lv_obj_set_style_bg_opa(turn, LV_OPA_COVER, LV_STATE_PRESSED);
         lv_obj_add_event_cb(turn, words_menu_cb, LV_EVENT_CLICKED, nullptr);
         lv_obj_align(text(turn, "Turn screen", &inter_15, TEXT), LV_ALIGN_LEFT_MID, 6, 0);
+    }
+    // The word-slot list, also reachable while the screen is turned (where
+    // the title is not a drop-down) and after dismissing the checked list.
+    if (words && !drawing && edit_slot < 0) {
+        lv_obj_t *wl = lv_button_create(c);
+        lv_obj_remove_style_all(wl);
+        lv_obj_set_size(wl, IN, ROW);
+        lv_obj_set_style_radius(wl, 10, 0);
+        lv_obj_set_style_bg_color(wl, SURFACE_2, LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(wl, LV_OPA_COVER, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(wl, [](lv_event_t *) { word_list_open(); }, LV_EVENT_CLICKED, nullptr);
+        lv_obj_align(text(wl, "Word list", &inter_15, TEXT), LV_ALIGN_LEFT_MID, 6, 0);
     }
     // A row with two choices, the one in use highlighted.
     auto pair = [&](const char *label, const char *a, const char *b, intptr_t va, intptr_t vb, bool second) {
@@ -3086,6 +3099,7 @@ static void page_make_slots() {
     for (int i = 0; i < 24; i++) word_idx[i] = WORD_EMPTY;
     secure_zero(cands, sizeof(cands));
     word_n = 0;
+    word_len = new_words;
 }
 
 static void page_fail(const char *msg, const char *sub) {

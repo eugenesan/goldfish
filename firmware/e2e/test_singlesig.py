@@ -1348,3 +1348,62 @@ def test_last_word_checksum_filter_follows_dropdown_edits(dev):
     for d in last[:3]:
         dev.key(d)
     assert not dev.has_key(wrong)
+
+
+def test_discard_prompt_checks_retained_slots_after_length_change(dev):
+    """A filled slot past the current 12-word length is still wiped on leave,
+    so Back from word 1 asks before dropping it."""
+    dev.tap("Enter words")
+    words_menu(dev)
+    dev.tap("24")
+    assert "Word 1 of 24" in dev.texts()
+    dev.tap("Word 1 of 24")
+    for _ in range(8):
+        if any(w.kind == "label" and w.text == "13  empty" and w.on for w in dev.widgets()):
+            break
+        dev.scroll_down()
+        dev.wait(30)
+    dev.tap("13  empty")
+    assert "Word 13 of 24" in dev.texts()
+    type_words(dev, "crew")
+    assert "Word 14 of 24" in dev.texts()
+    words_menu(dev)
+    dev.tap("12")
+    assert "Word 12 of 12" in dev.texts()
+    for _ in range(11):
+        dev.back()
+    assert "Word 1 of 12" in dev.texts()
+    dev.back()
+    assert "Discard these words?" in dev.text()
+    dev.tap("Cancel")
+    assert "Word 1 of 12" in dev.texts() and "Discard these words?" not in dev.text()
+
+
+def test_landscape_word_list_reopens_for_accept(dev):
+    """Turned on its side, the checked list can be dismissed and reopened from
+    the three-dot menu's Word list entry, so Accept still loads the seed."""
+    words = MNEMONIC.split()
+    dev.tap("Enter words")
+    words_menu(dev)
+    dev.tap("Turn screen")
+    assert dev.screenshot().size == (320, 240)
+    type_words(dev, " ".join(words[:-1]))
+    for letter in words[-1]:
+        if words[-1] in dev.texts():
+            break
+        dev.key(letter)
+    dev.tap(words[-1])
+    assert dev.screen == "ENTER_WORDS" and "Accept" in dev.texts()
+    assert dev.screenshot().size == (320, 240)
+    dev.cmd("tap 5 5")                           # dismiss the checked list
+    dev.wait(200)
+    assert dev.screen == "ENTER_WORDS" and "Accept" not in dev.texts()
+    words_menu(dev)
+    assert "Word list" in dev.texts()
+    dev.tap("Word list")
+    dev.wait(100)
+    assert "Accept" in dev.texts()
+    dev.tap("Accept")
+    assert dev.screen == "WALLET", dev.text()
+    assert dev.screenshot().size == (240, 320)
+    assert fingerprint_on_screen(dev) == Seed(MNEMONIC).fingerprint

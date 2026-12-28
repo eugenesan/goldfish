@@ -135,8 +135,11 @@ with a valid checksum. When the words are complete, the checked list opens
 scrolled to the end with the seed's fingerprint beside an "Accept" button;
 nothing loads until Accept is tapped. Back shows the word entered on the
 screen before, to accept again or change, and going forward again shows the
-words already entered after it; Back from the first word asks before they are
-forgotten. Tapping the title ("Word 1 of 12") opens the word list: every slot
+words already entered after it; Back from the first word asks before any
+filled slot is forgotten, including words kept past the current 12-word
+length. Tapping the title ("Word 1 of 12") opens the word list (also in the
+three-dot menu, so it reopens while turned on its side or after dismissing the
+checked list): every slot
 is shown, with `+` on the left (insert an empty word before it, shifting the
 words after it down) and `-` on the right (remove it, shifting the words after
 it up); tapping a word moves it to the editor. The list's checksum filter is

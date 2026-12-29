@@ -309,8 +309,11 @@ def disk_mode(dev, name):
 
 def has_row(dev, side, row, chars):
     texts = dev.texts()
-    return (any(t.startswith("Side ") and ("Side " + side) in t and ("Row " + row) in t for t in texts)
-            and (chars + "/60") in texts)
+    for i, t in enumerate(texts):
+        if (t.startswith("Side ") and ("Side " + side) in t and ("Row " + row) in t
+                and i + 1 < len(texts) and texts[i + 1] == chars + "/60"):
+            return True
+    return False
 
 
 def test_backup_as_disk_standard_and_compact(dev):
@@ -383,8 +386,8 @@ def test_disk_24_words_standard_two_sides_compact_one_side(dev):
     assert len(cells) == 24 and cells[0] == "01 grunt" and cells[11] == "12 melody"
     assert cells[12] == "13 future" and cells[-1] == "24 weapon", cells
     disk_mode(dev, "Compact")
-    assert has_row(dev, "1/1", "1/2", "58")
-    assert has_row(dev, "1/1", "2/2", "58")
+    assert has_row(dev, "1/1", "1/2", "59")
+    assert has_row(dev, "1/1", "2/2", "59")
     rows = disk_rows(dev, compact=True)
     assert len(rows) == 2, rows
     assert rows[0] == "grun spoo blea can blus warm farm fame coun file argu melo"
@@ -521,6 +524,10 @@ def test_disk_spread_yes_no_controls_row_distribution(dev):
     assert any(t.startswith("Side 1/1") and "Row 1/2" in t for t in dev.texts())
     assert any(t.startswith("Side 1/1") and "Row 2/2" in t for t in dev.texts())
     assert "55/60" in dev.texts() and "27/60" in dev.texts(), dev.texts()
+    # Compact still counts fixed-width 4-character cells (3-letter words
+    # padded), so twelve short words fill 12*4 + 11 spaces = 59 characters.
+    disk_mode(dev, "Compact")
+    assert has_row(dev, "1/1", "1/1", "59"), dev.texts()
     dev.tap("Done")
     assert dev.screen == "WALLET_OPTIONS"
 

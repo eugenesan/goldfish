@@ -5260,7 +5260,7 @@ static void disk_emit_compact(const uint16_t *idx, int start, int end, int chars
             while (k < 4 && w[k]) { ab[k] = w[k]; k++; }
             ab[k] = 0;
             len += (size_t)snprintf(out + len, sizeof(disk_rows[disk_rows_n]) - len,
-                                    s == 0 ? "%s" : " %s", ab);
+                                    s == 0 ? "%-4s" : " %-4s", ab);
         }
         disk_row_start[disk_rows_n] = uint8_t(first);
         disk_row_count[disk_rows_n] = uint8_t(j - first);
